@@ -24,12 +24,14 @@ const ATTENTION: &str = include_str!("attention.cu");
 const SAMPLING: &str = include_str!("sampling.cu");
 const MMQ: &str = include_str!("mmq.cu");
 const EAGLE: &str = include_str!("eagle.cu");
+const QSTATE: &str = include_str!("qstate.cu");
 
 #[derive(Clone, Copy)]
 pub(super) enum Family {
     Forward,
     Mmq,
     Eagle,
+    QState,
 }
 
 impl Family {
@@ -38,11 +40,15 @@ impl Family {
             Family::Forward => &[COMMON, KV, NORM, MATVEC, PREFILL, ATTENTION, SAMPLING],
             Family::Mmq => &[COMMON, MMQ],
             Family::Eagle => &[COMMON, MATVEC, EAGLE],
+            Family::QState => &[COMMON, QSTATE],
         }
     }
 
     fn options(self) -> CompileOptions {
-        let mut options = shared_defines();
+        let mut options = match self {
+            Family::QState => Vec::new(),
+            _ => shared_defines(),
+        };
         if let Family::Eagle = self {
             options.push("-DEAGLE_HEAD".to_string());
         }
@@ -58,6 +64,7 @@ impl Family {
             Family::Forward => ("NVRTC compile: forward kernels", "kernel load: forward"),
             Family::Mmq => ("NVRTC compile: mmq kernels", "kernel load: mmq"),
             Family::Eagle => ("NVRTC compile: EAGLE kernels", "kernel load: EAGLE"),
+            Family::QState => ("NVRTC compile: qstate kernels", "kernel load: qstate"),
         }
     }
 }
@@ -77,7 +84,7 @@ fn shared_defines() -> Vec<String> {
     defines
 }
 
-static MODULES: Mutex<[Option<Arc<CudaModule>>; 3]> = Mutex::new([None, None, None]);
+static MODULES: Mutex<[Option<Arc<CudaModule>>; 4]> = Mutex::new([None, None, None, None]);
 
 pub(super) fn kernel_module(
     context: &Arc<CudaContext>,

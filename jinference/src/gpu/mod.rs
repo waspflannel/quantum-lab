@@ -5,6 +5,7 @@ pub mod matvec;
 pub mod mmq;
 pub mod norm;
 pub mod prefill;
+pub mod qstate;
 pub mod sampling;
 
 use std::error::Error;
@@ -56,12 +57,8 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(quantized_len: usize, attention_parts_len: usize) -> Result<Self, Box<dyn Error>> {
-        require_libraries()?;
-        let context = CudaContext::new(0)?;
-        unsafe { context.disable_event_tracking() };
-        crate::timings::watch(&context);
-        let module = kernel_module(&context, Family::Forward)?;
-        let stream = context.new_stream()?;
+        let stream = device_stream()?;
+        let module = kernel_module(stream.context(), Family::Forward)?;
         Ok(Self {
             position: stream.alloc_zeros(1)?,
             quantized: stream.alloc_zeros(quantized_len)?,
@@ -111,14 +108,16 @@ impl Gpu {
     }
 
     fn launch<'a>(&'a self, function: &'a CudaFunction) -> Launch<'a> {
-        Launch {
-            stream: &self.stream,
-            function,
-            slots: [0; MAX_LAUNCH_ARGS],
-            len: 0,
-            shared_bytes: 0,
-        }
+        Launch::new(&self.stream, function)
     }
+}
+
+fn device_stream() -> Result<Arc<CudaStream>, Box<dyn Error>> {
+    require_libraries()?;
+    let context = CudaContext::new(0)?;
+    unsafe { context.disable_event_tracking() };
+    crate::timings::watch(&context);
+    Ok(context.new_stream()?)
 }
 
 const MAX_LAUNCH_ARGS: usize = 20;
@@ -151,7 +150,17 @@ struct Launch<'a> {
     shared_bytes: u32,
 }
 
-impl Launch<'_> {
+impl<'a> Launch<'a> {
+    fn new(stream: &'a CudaStream, function: &'a CudaFunction) -> Self {
+        Self {
+            stream,
+            function,
+            slots: [0; MAX_LAUNCH_ARGS],
+            len: 0,
+            shared_bytes: 0,
+        }
+    }
+
     fn push(&mut self, value: u64) -> &mut Self {
         self.slots[self.len] = value;
         self.len += 1;
@@ -180,6 +189,14 @@ impl Launch<'_> {
 
     fn float(&mut self, value: f32) -> &mut Self {
         self.push(value.to_bits() as u64)
+    }
+
+    fn long(&mut self, value: u64) -> &mut Self {
+        self.push(value)
+    }
+
+    fn double(&mut self, value: f64) -> &mut Self {
+        self.push(value.to_bits())
     }
 
     fn shared(&mut self, bytes: u32) -> &mut Self {

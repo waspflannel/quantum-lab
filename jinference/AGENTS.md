@@ -28,7 +28,7 @@ Copy the style of `src/`. A good reference file is `src/tokenizer/decode.rs`.
 - **Errors:** return `Result` for things that can fail at runtime (file reads, JSON). `expect("what")` only for things that are bugs if they fail (compiling a constant pattern or template).
 - **Keep modules and functions private** unless another component, a binary or the tokenizer tests need them. Never make something `pub` just so a test can reach inside. `lib.rs` re-exports the tokenizer entry points, `encode` and `encode_batch`, and exposes the modules the `jinference`, `numerics` and `profile` binaries use.
 - **Replace, don't keep both.** When a fast version of a stage lands, the old version is deleted, not kept as a reference (the hand-written splitter removed `fancy-regex`). When two shortcuts overlap, call the existing one (`encode_piece` calls `whole_piece_id`) instead of repeating its checks.
-- **GPU kernels live by family.** Each family is a `.cu` file in `src/gpu` with a launcher `.rs` of the same name that owns its launches; model code calls those named operations, never a kernel name. `kernel_cache.rs` groups families into modules (forward, mmq, draft, EAGLE) that compile only when a mode loads them (`Gpu::load_*`). No env-var A/B switches on main: measure with a throwaway build.
+- **GPU kernels live by family.** Each family is a `.cu` file in `src/gpu` with a launcher `.rs` of the same name that owns its launches; model code calls those named operations, never a kernel name. `kernel_cache.rs` groups families into modules (forward, mmq, draft, EAGLE, qstate) that compile only when a mode loads them (`Gpu::load_*`, `QuantumState`). No env-var A/B switches on main: measure with a throwaway build.
 
 ## Comments
 

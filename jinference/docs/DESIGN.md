@@ -49,8 +49,22 @@ Each family is a `.cu` file in `src/gpu` with a launcher `.rs` of the same name.
 - **mmq:** int8 tensor-core projections for exact passes of 9 or more tokens (copy verify, wide batches). A block holds 1, 2 or 8 groups of 16 rows, and each group splits K over its own warps, so the groups share activation loads while each row streams in adjacent K pieces. `mmq.rs` picks the group count from the matrix shape: long-K down keeps 1, a matrix whose 128-row grid fits in one wave of SMs (o_proj) takes 8 from 10 tokens and 1 below that, everything else 2 (`results/mmq-redesign-2026-11-24.md`, `results/mmq-token-groups-2026-11-24.md`).
 - **draft:** picks the head's candidate tokens and advances the draft on the GPU (`top_candidates`, `draft_advance`).
 - **EAGLE:** DSpark's hidden-state capture, feature gather and Markov head (`capture_hidden`, `gather_features`, `markov_bias`, `markov_step`). The name is left from the EAGLE3 head that first used them.
+- **qstate:** the Q-Seq state vector (`branch_weights`, `finish_weights`, `scale_branch`, `reset_token`). It compiles with `common` only, without the Qwen defines, and loads through `QuantumState::zero` or `from_amplitudes` instead of `Gpu::new`, so it needs no GGUF and allocates no Qwen scratch.
 
 `docs/kernel-speed/` records how kernels are measured and every rejected experiment (`negative-results.md`).
+
+### Quantum state (Q-Seq Part 1)
+
+`gpu::qstate::QuantumState` (re-exported as `jinference::qstate`) is one exact, dense state vector on the GPU: `n_m` memory qubits and `n_v` token qubits. Gates, sampling, the decode loop and the CLI mode are later parts.
+
+- **Storage:** complex64, interleaved, in one `CudaSlice<f32>` laid out `[re0, im0, re1, im1, ...]`. Kernels read it as `float2*`; host calls take and return `[f32; 2]` pairs, real then imaginary.
+- **Basis order:** memory in the low bits, token in the high bits. The amplitude index is `(token_id << n_m) | memory_id`, bit zero least significant in each register. Global qubit `q` has mask `1 << q`; token bit `j` is global qubit `n_m + j`. Each token's conditional memory vector is one contiguous slab of `2^n_m` amplitudes, and token zero is the prefix of the vector.
+- **Capacity:** `8 * 2^(n_m + n_v)` bytes, so 28, 29 and 30 qubits take 2, 4 and 8 GiB. 30 is the ceiling on the 12 GB card; 31 or more is rejected before CUDA starts. Either register may have zero width, down to the one-amplitude state `(0, 0)`. Kernel indices and strides are 64-bit.
+- **Operations:** `zero`, `from_amplitudes` (uploads into the final allocation and keeps the caller's scale), `read_amplitudes` (a range, synchronized before it returns), `norm_squared`, `renormalize`, `probability_one`, `project` and `reset_measured_token`. A wrong qubit index, upload length, read range or token ID returns an error.
+- **Reductions:** squared components are summed in `f64`. `branch_weights` writes at most 1,024 pairs of block sums and `finish_weights` reduces them in one block, in 16 KiB of scratch. `probability_one` returns `w1 / (w0 + w1)`, so it is right for an unnormalized state too.
+- **Measurement:** `project(qubit, value)` sums the selected branch directly, returns an error and writes nothing when that weight is zero or not finite, and otherwise zeroes the other branch and scales the kept amplitudes by `1 / sqrt(w)`, computed in `f64` and stored as `f32`. `renormalize` applies the same rule to the whole state.
+- **Reset contract:** `reset_measured_token(token_id)` is valid only after every token bit has been projected, and the caller passes the measured ID. It copies that token's slab onto slab zero and clears the source, which keeps the conditional memory amplitudes and their phases exactly. Token zero is a no-op. The state does not record which bits were measured; the decode loop (Part 4) owns that, and a reset on an unmeasured token is a caller bug.
+- **Verification:** `python scripts/qstate-reference.py`, after `cargo build --release` and with NVRTC on PATH. It drives `numerics qstate n_m n_v zero|amplitudes.bin operation...` (`norm`, `renormalize`, `probability:Q`, `project:Q:0|1`, `reset:TOKEN`, `read:START:END`), which launches every qstate kernel, and compares each result with NumPy complex128 on the same uploaded values. The capacity check is `numerics qstate 20 10 zero norm read:0:2 read:1073741822:1073741824` (30 qubits) and `numerics qstate 21 10 zero norm` (31, rejected). Results: `results/part1-qstate-2026-11-25.md`.
 
 ## 4. How we work
 

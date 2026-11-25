@@ -1,18 +1,24 @@
 use std::error::Error;
+use std::fs::File;
 use std::path::Path;
 
 use jinference::encode;
 use jinference::model::{MemoryOptions, Model, PlacementRequest};
+use jinference::qstate::QuantumState;
 use jinference::tokenizer::added::AddedTokens;
 use jinference::tokenizer::bpe::Bpe;
 use jinference::tokenizer::cache::PieceCache;
 use jinference::tokenizer::loader::load;
 use jinference::weightloader::qwen3::Qwen3;
+use memmap2::Mmap;
 
 const WINDOW: usize = 512;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|mode| mode == "qstate") {
+        return qstate(&args[1..]);
+    }
     if args.len() == 3 {
         return perplexity(&args[0], &args[1], &args[2]);
     }
@@ -102,4 +108,56 @@ fn perplexity(
         (total / scored as f64).exp()
     );
     Ok(())
+}
+
+fn qstate(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let [memory_qubits, token_qubits, source, operations @ ..] = args else {
+        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END]...".into());
+    };
+    let (memory_qubits, token_qubits) = (memory_qubits.parse()?, token_qubits.parse()?);
+    let mut state = match source.as_str() {
+        "zero" => QuantumState::zero(memory_qubits, token_qubits)?,
+        path => QuantumState::from_amplitudes(memory_qubits, token_qubits, &amplitude_file(path)?)?,
+    };
+    for operation in operations {
+        match run_operation(&mut state, operation) {
+            Ok(result) => println!("{operation} {result}"),
+            Err(error) => println!("{operation} error {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn amplitude_file(path: &str) -> Result<Vec<[f32; 2]>, Box<dyn Error>> {
+    let bytes = unsafe { Mmap::map(&File::open(path)?)? };
+    let (floats, _) = bytes.as_chunks::<4>();
+    let (pairs, _) = floats.as_chunks::<2>();
+    let amplitude = |[re, im]: &[[u8; 4]; 2]| [f32::from_le_bytes(*re), f32::from_le_bytes(*im)];
+    Ok(pairs.iter().map(amplitude).collect())
+}
+
+fn run_operation(state: &mut QuantumState, operation: &str) -> Result<String, Box<dyn Error>> {
+    let fields: Vec<&str> = operation.split(':').collect();
+    match fields[..] {
+        ["norm"] => Ok(format!("{:e}", state.norm_squared()?)),
+        ["renormalize"] => state.renormalize().map(|()| "ok".to_string()),
+        ["probability", qubit] => Ok(format!("{:e}", state.probability_one(qubit.parse()?)?)),
+        ["project", qubit, value] => state
+            .project(qubit.parse()?, value == "1")
+            .map(|()| "ok".to_string()),
+        ["reset", token] => state
+            .reset_measured_token(token.parse()?)
+            .map(|()| "ok".to_string()),
+        ["read", start, end] => Ok(hex(&state.read_amplitudes(start.parse()?..end.parse()?)?)),
+        _ => Err("unknown operation".into()),
+    }
+}
+
+fn hex(amplitudes: &[[f32; 2]]) -> String {
+    let little_endian = |component: &f32| format!("{:08x}", component.to_bits().swap_bytes());
+    amplitudes
+        .as_flattened()
+        .iter()
+        .map(little_endian)
+        .collect()
 }

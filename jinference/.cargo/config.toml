@@ -1,0 +1,3 @@
+# The CPU kernels use AVX2, FMA and F16C intrinsics; Jaden's Ryzen 7 9700X has all three.
+[build]
+rustflags = ["-C", "target-feature=+avx2,+fma,+f16c"]

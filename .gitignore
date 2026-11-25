@@ -1,0 +1,10 @@
+target/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+models/
+data/
+.env

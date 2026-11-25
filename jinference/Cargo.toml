@@ -1,0 +1,30 @@
+[package]
+name = "jinference"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aho-corasick = "1.1.5"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-12080", "dynamic-loading"] }
+memmap2 = "0.9.12"
+minijinja = { version = "3.0.3", features = ["json", "serde"] }
+minijinja-contrib = { version = "3.0.3", features = ["pycompat"] }
+rayon = "1.12.0"
+regex-syntax = "0.8.11"
+rustc-hash = "2.1.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smallvec = "1.16.4"
+unicode-normalization = "0.1.26"
+
+[features]
+# CUPTI kernel tracing for the `profile` binary; the engine never loads it.
+profile = ["cudarc/cupti"]
+
+[[bin]]
+name = "profile"
+required-features = ["profile"]
+
+[[test]]
+name = "verification"
+path = "tests/verification/verification.rs"

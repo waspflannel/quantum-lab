@@ -1,0 +1,17 @@
+# Rust build output
+target/
+**/*.rs.bk
+*.pdb
+
+# IDE
+.vs/
+.vscode/
+.idea/
+
+# Models
+models/
+*.gguf
+*.safetensors
+
+# Local notes
+.notes/

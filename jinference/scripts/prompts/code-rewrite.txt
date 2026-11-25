@@ -1,0 +1,14 @@
+Here is a Python function. Rewrite it so it is clearer and keeps the same behavior. Return only the rewritten function.
+
+def f(a,b,c):
+    r=[]
+    for i in range(len(a)):
+        if a[i]>0 and b[i]>c:
+            r.append(a[i]*b[i]-c)
+        elif a[i]<0:
+            r.append(0)
+        else:
+            r.append(a[i])
+    return r
+
+/no_think

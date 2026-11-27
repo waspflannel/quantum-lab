@@ -25,6 +25,7 @@ const SAMPLING: &str = include_str!("sampling.cu");
 const MMQ: &str = include_str!("mmq.cu");
 const EAGLE: &str = include_str!("eagle.cu");
 const QSTATE: &str = include_str!("qstate.cu");
+const QGATE: &str = include_str!("qgate.cu");
 
 #[derive(Clone, Copy)]
 pub(super) enum Family {
@@ -40,7 +41,7 @@ impl Family {
             Family::Forward => &[COMMON, KV, NORM, MATVEC, PREFILL, ATTENTION, SAMPLING],
             Family::Mmq => &[COMMON, MMQ],
             Family::Eagle => &[COMMON, MATVEC, EAGLE],
-            Family::QState => &[COMMON, QSTATE],
+            Family::QState => &[COMMON, QSTATE, QGATE],
         }
     }
 

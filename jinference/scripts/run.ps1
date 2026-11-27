@@ -32,8 +32,8 @@ $dsparkHead = Join-Path $models 'dspark-qwen3-14b-block7\model.safetensors'
 $defaultDraftMax = @{ chat = 7; copy = 31; dspark = 7 }
 if ($CtxSize -le 0) { $CtxSize = 8192 }
 if (-not $KvType) { $KvType = if ($CtxSize -le 6144) { 'f16' } else { 'q8_0' } }
-$nvrtcDir = 'C:\Users\jaden\AppData\Local\uv\cache\archive-v0\hlTrU5PclE-TRZ6X\torch\lib'
-if (-not (Get-Command 'nvrtc64_*.dll' -ErrorAction SilentlyContinue) -and (Test-Path $nvrtcDir)) {
+$nvrtcDir = 'C:\Users\jaden\vfx_sdk_core_v1.3.0.0_windows\VFXSDK_windows_1.3.0.0\VideoFX\bin'
+if (-not (Get-Command 'nvrtc64_120_0.dll' -ErrorAction SilentlyContinue) -and (Test-Path $nvrtcDir)) {
     $env:PATH = $nvrtcDir + ';' + $env:PATH
 }
 

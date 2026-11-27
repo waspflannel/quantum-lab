@@ -5,6 +5,7 @@ pub mod matvec;
 pub mod mmq;
 pub mod norm;
 pub mod prefill;
+mod qgate;
 pub mod qstate;
 pub mod sampling;
 

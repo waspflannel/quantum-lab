@@ -5,12 +5,12 @@ use std::sync::Arc;
 use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DriverError};
 
 use super::kernel_cache::{kernel_module, Family};
-use super::{device_stream, Launch};
+use super::{device_stream, qgate, Launch};
 
 const MAX_QUBITS: u32 = 30;
 const REDUCE_BLOCKS: usize = 1024;
 const REDUCE_THREADS: u32 = 1024;
-const WRITE_THREADS: u32 = 256;
+pub(super) const WRITE_THREADS: u32 = 256;
 
 struct Kernels {
     branch_weights: CudaFunction,
@@ -37,6 +37,7 @@ pub struct QuantumState {
     memory_qubits: u32,
     token_qubits: u32,
     kernels: Kernels,
+    gates: qgate::Kernels,
 }
 
 impl QuantumState {
@@ -126,6 +127,45 @@ impl QuantumState {
         Ok(())
     }
 
+    pub fn rx(&mut self, qubit: u32, theta: f32) -> Result<(), Box<dyn Error>> {
+        let mask = self.qubit_mask(qubit)?;
+        let theta = finite_angle(theta)?;
+        self.gates
+            .rx(&self.stream, &mut self.amplitudes, mask, theta)?;
+        Ok(())
+    }
+
+    pub fn ry(&mut self, qubit: u32, theta: f32) -> Result<(), Box<dyn Error>> {
+        let mask = self.qubit_mask(qubit)?;
+        let theta = finite_angle(theta)?;
+        self.gates
+            .ry(&self.stream, &mut self.amplitudes, mask, theta)?;
+        Ok(())
+    }
+
+    pub fn rz(&mut self, qubit: u32, theta: f32) -> Result<(), Box<dyn Error>> {
+        let mask = self.qubit_mask(qubit)?;
+        let theta = finite_angle(theta)?;
+        self.gates
+            .rz_parity(&self.stream, &mut self.amplitudes, mask, theta)?;
+        Ok(())
+    }
+
+    pub fn cz(&mut self, first: u32, second: u32) -> Result<(), Box<dyn Error>> {
+        let (first, second) = self.pair_masks(first, second)?;
+        self.gates
+            .cz(&self.stream, &mut self.amplitudes, first, second)?;
+        Ok(())
+    }
+
+    pub fn rzz(&mut self, first: u32, second: u32, theta: f32) -> Result<(), Box<dyn Error>> {
+        let (first, second) = self.pair_masks(first, second)?;
+        let theta = finite_angle(theta)?;
+        self.gates
+            .rz_parity(&self.stream, &mut self.amplitudes, first | second, theta)?;
+        Ok(())
+    }
+
     fn allocate(memory_qubits: u32, token_qubits: u32) -> Result<Self, Box<dyn Error>> {
         let qubits = memory_qubits + token_qubits;
         if qubits > MAX_QUBITS {
@@ -143,6 +183,7 @@ impl QuantumState {
             memory_qubits,
             token_qubits,
             kernels: Kernels::load(&module)?,
+            gates: qgate::Kernels::load(&module)?,
         })
     }
 
@@ -156,6 +197,15 @@ impl QuantumState {
             return Err(format!("qubit {qubit} is outside a state of {qubits} qubits").into());
         }
         Ok(1 << qubit)
+    }
+
+    fn pair_masks(&self, first: u32, second: u32) -> Result<(u64, u64), Box<dyn Error>> {
+        if first == second {
+            return Err(
+                format!("a two-qubit gate needs two different qubits, not {first} twice").into(),
+            );
+        }
+        Ok((self.qubit_mask(first)?, self.qubit_mask(second)?))
     }
 
     fn branch_weights(&mut self, mask: u64) -> Result<[f64; 2], Box<dyn Error>> {
@@ -204,6 +254,13 @@ impl QuantumState {
     }
 }
 
-fn write_grid(elements: u64) -> (u32, u32, u32) {
+fn finite_angle(theta: f32) -> Result<f32, Box<dyn Error>> {
+    if !theta.is_finite() {
+        return Err(format!("angle {theta} is not finite").into());
+    }
+    Ok(theta)
+}
+
+pub(super) fn write_grid(elements: u64) -> (u32, u32, u32) {
     (elements.div_ceil(WRITE_THREADS as u64) as u32, 1, 1)
 }

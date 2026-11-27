@@ -112,7 +112,7 @@ fn perplexity(
 
 fn qstate(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [memory_qubits, token_qubits, source, operations @ ..] = args else {
-        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END]...".into());
+        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END|rx:Q:ANGLE|ry:Q:ANGLE|rz:Q:ANGLE|cz:A:B|rzz:A:B:ANGLE]...".into());
     };
     let (memory_qubits, token_qubits) = (memory_qubits.parse()?, token_qubits.parse()?);
     let mut state = match source.as_str() {
@@ -147,6 +147,21 @@ fn run_operation(state: &mut QuantumState, operation: &str) -> Result<String, Bo
             .map(|()| "ok".to_string()),
         ["reset", token] => state
             .reset_measured_token(token.parse()?)
+            .map(|()| "ok".to_string()),
+        ["rx", qubit, angle] => state
+            .rx(qubit.parse()?, angle.parse()?)
+            .map(|()| "ok".to_string()),
+        ["ry", qubit, angle] => state
+            .ry(qubit.parse()?, angle.parse()?)
+            .map(|()| "ok".to_string()),
+        ["rz", qubit, angle] => state
+            .rz(qubit.parse()?, angle.parse()?)
+            .map(|()| "ok".to_string()),
+        ["cz", first, second] => state
+            .cz(first.parse()?, second.parse()?)
+            .map(|()| "ok".to_string()),
+        ["rzz", first, second, angle] => state
+            .rzz(first.parse()?, second.parse()?, angle.parse()?)
             .map(|()| "ok".to_string()),
         ["read", start, end] => Ok(hex(&state.read_amplitudes(start.parse()?..end.parse()?)?)),
         _ => Err("unknown operation".into()),

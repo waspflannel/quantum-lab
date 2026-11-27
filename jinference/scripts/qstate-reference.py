@@ -1,4 +1,5 @@
 import argparse
+import itertools
 import subprocess
 import sys
 import tempfile
@@ -11,11 +12,16 @@ SEED = 20261125
 SCALE_ATOL = 2e-7
 SCALE_RTOL = 2e-6
 REDUCE_RTOL = 1e-11
-MUTATING = ("project", "renormalize", "reset")
+NORM_DRIFT = 5e-7
+RETURN_RTOL = 5e-6
+GATES = {"rx": 1, "ry": 1, "rz": 1, "cz": 2, "rzz": 2}
+MUTATING = ("project", "renormalize", "reset", *GATES)
+ANGLES = [0.0, 0.73, -1.21, np.pi, 2.0**-10 - np.pi, 2.0 * np.pi]
 
 rng = np.random.default_rng(SEED)
-counts = {"processes": 0, "exact": 0, "scaled": 0, "reduced": 0, "errors": 0}
+counts = {"processes": 0, "exact": 0, "scaled": 0, "reduced": 0, "errors": 0, "gates": 0, "drifts": 0, "returns": 0}
 worst = {"scaled_abs": 0.0, "scaled_ratio": 0.0, "reduced_rel": 0.0, "tiny_rel": 0.0}
+worst.update({"wide_abs": 0.0, "wide_ratio": 0.0, "drift": 0.0, "return_error": 0.0, "return_drift": 0.0})
 failures = []
 
 
@@ -67,6 +73,60 @@ def moved_slab(pairs, memory_qubits, token):
     return slabs.reshape(-1, 2)
 
 
+def gate_matrix(kind, angle):
+    half = float(angle) / 2.0
+    cosine, sine = np.cos(half), np.sin(half)
+    if kind == "rx":
+        return np.array([[cosine, -1j * sine], [-1j * sine, cosine]])
+    if kind == "ry":
+        return np.array([[cosine, -sine], [sine, cosine]], dtype=np.complex128)
+    if kind == "rz":
+        return np.diag(np.exp(1j * half * np.array([-1.0, 1.0])))
+    if kind == "cz":
+        return np.diag([1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
+    return np.diag(np.exp(1j * half * np.array([-1.0, 1.0, 1.0, -1.0])))
+
+
+def apply_gate(state, kind, targets, angle):
+    qubits = state.size.bit_length() - 1
+    axes = [qubits - 1 - qubit for qubit in targets]
+    front = list(range(len(axes)))
+    tensor = np.moveaxis(state.reshape((2,) * qubits), axes, front)
+    rotated = (gate_matrix(kind, angle) @ tensor.reshape(1 << len(axes), -1)).reshape(tensor.shape)
+    return np.moveaxis(rotated, front, axes).ravel()
+
+
+def negated_where_both_set(pairs, targets):
+    index = np.arange(pairs.shape[0])
+    both = (index >> targets[0]) & (index >> targets[1]) & 1 == 1
+    flipped = pairs.copy()
+    flipped[both] = -flipped[both]
+    return flipped
+
+
+def gate_arguments(kind, fields):
+    targets = [int(field) for field in fields[: GATES[kind]]]
+    with np.errstate(over="ignore"):
+        angle = np.float32(float(fields[-1])) if kind != "cz" else np.float32(0.0)
+    return targets, angle
+
+
+def gate_is_valid(targets, angle, qubits):
+    distinct = len(set(targets)) == len(targets)
+    return distinct and all(0 <= qubit < qubits for qubit in targets) and bool(np.isfinite(angle))
+
+
+def gate_step(kind, targets, angle=None):
+    fields = [kind, *map(str, targets)]
+    if kind != "cz":
+        fields.append(repr(float(np.float32(angle))))
+    return ":".join(fields)
+
+
+def read_pairs(text):
+    return np.frombuffer(bytes.fromhex(text), dtype="<f4").reshape(-1, 2)
+
+
 def fail(label, message):
     failures.append(f"{label}: {message}")
 
@@ -77,18 +137,19 @@ def check_exact(label, got, expected):
         fail(label, "amplitudes are not bit-identical")
 
 
-def check_scaled(label, got, reference):
+def check_scaled(label, got, reference, input_scale=1.0):
     counts["scaled"] += 1
+    wide = "wide" if input_scale > 1.0 else "scaled"
     expected = as_pairs(reference)
     if got.shape != expected.shape:
         return fail(label, f"read {got.shape[0]} amplitudes, expected {expected.shape[0]}")
     got = got.astype(np.float64)
     finite = np.isfinite(expected)
     error = np.abs(got[finite] - expected[finite])
-    ratio = error / (SCALE_ATOL + SCALE_RTOL * np.abs(expected[finite]))
+    ratio = error / (SCALE_ATOL * input_scale + SCALE_RTOL * np.abs(expected[finite]))
     if error.size:
-        worst["scaled_abs"] = max(worst["scaled_abs"], float(error.max()))
-        worst["scaled_ratio"] = max(worst["scaled_ratio"], float(ratio.max()))
+        worst[wide + "_abs"] = max(worst[wide + "_abs"], float(error.max()))
+        worst[wide + "_ratio"] = max(worst[wide + "_ratio"], float(ratio.max()))
         if not ratio.max() <= 1.0:
             fail(label, f"amplitude error {error.max():.3e} is {ratio.max():.3f} of the tolerance")
     if not np.array_equal(got[~finite], expected[~finite], equal_nan=True):
@@ -112,6 +173,25 @@ def check_reduced(label, text, expected, tiny=False):
             fail(label, f"{got!r} differs from {expected!r} by {relative:.3e}")
 
 
+def check_drift(label, got, before):
+    counts["drifts"] += 1
+    drift = abs(norm_squared(promote(got)) - before) / before
+    worst["drift"] = max(worst["drift"], drift)
+    if not drift <= NORM_DRIFT:
+        fail(label, f"squared norm drifted by {drift:.3e}")
+
+
+def check_return(label, got, pairs):
+    counts["returns"] += 1
+    start, end = promote(pairs), promote(got)
+    error = float(np.linalg.norm(end - start) / np.linalg.norm(start))
+    drift = abs(norm_squared(end) - norm_squared(start)) / norm_squared(start)
+    worst["return_error"] = max(worst["return_error"], error)
+    worst["return_drift"] = max(worst["return_drift"], drift)
+    if not max(error, drift) <= RETURN_RTOL:
+        fail(label, f"returned with L2 error {error:.3e} and squared-norm drift {drift:.3e}")
+
+
 def succeeded(label, result, should_succeed):
     errored = result.startswith("error ")
     if not should_succeed:
@@ -127,7 +207,7 @@ def run(binary, memory_qubits, token_qubits, source, operations):
     return subprocess.run(command, capture_output=True, text=True)
 
 
-def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, full_reads=True, tiny=False):
+def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, full_reads=True, tiny=False, returns=False):
     qubits = memory_qubits + token_qubits
     dimension = 1 << qubits
     if pairs is None:
@@ -148,6 +228,9 @@ def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, fu
         return fail(name, f"exit {done.returncode}, {len(lines)} of {len(operations)} results: {done.stderr.strip()[:200]}")
     device = pairs
     pending = None
+    one_step = True
+    input_scale = 1.0
+    norm_before = None
     chain = promote(pairs)
     chain_moved = False
     for operation, line in zip(operations, lines):
@@ -157,19 +240,44 @@ def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, fu
             return fail(label, f"result line is for {echoed}")
         fields = operation.split(":")
         kind = fields[0]
+        if kind in GATES:
+            targets, angle = gate_arguments(kind, fields[1:])
+            if not succeeded(label, result, gate_is_valid(targets, angle, qubits)):
+                continue
+            counts["gates"] += 1
+            chain = apply_gate(chain, kind, targets, angle)
+            if device is None:
+                pending = apply_gate(pending, kind, targets, angle)
+                one_step = False
+                norm_before = None
+            elif kind == "cz":
+                flipped = negated_where_both_set(device, targets)
+                if not np.array_equal(as_pairs(apply_gate(promote(device), kind, targets, angle)), flipped):
+                    fail(label, "the CZ matrix and the sign-flip rule disagree")
+                device = flipped
+            else:
+                current = promote(device)
+                pending = apply_gate(current, kind, targets, angle)
+                one_step = True
+                input_scale = max(1.0, float(np.abs(device).max()))
+                norm_before = norm_squared(current)
+                device = None
+            continue
         numbers = [int(field) for field in fields[1:]]
         if kind == "read":
             start, end = numbers
             if not succeeded(label, result, start <= end <= dimension):
                 continue
-            got = np.frombuffer(bytes.fromhex(result), dtype="<f4").reshape(-1, 2)
+            got = read_pairs(result)
             if device is not None:
                 check_exact(label, got, device[start:end])
-            else:
-                check_scaled(label + " vs one step", got, pending[start:end])
+            elif one_step:
+                check_scaled(label + " vs one step", got, pending[start:end], input_scale)
             if chain_moved:
                 check_scaled(label + " vs chain", got, chain[start:end])
             if device is None and (start, end) == (0, dimension):
+                if norm_before is not None:
+                    check_drift(label, got, norm_before)
                 device = got.copy()
                 pending = None
             continue
@@ -188,6 +296,9 @@ def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, fu
             if succeeded(label, result, can_normalize(weight)):
                 pending = current * (1.0 / np.sqrt(weight))
                 chain = chain * (1.0 / np.sqrt(norm_squared(chain)))
+                one_step = True
+                input_scale = 1.0
+                norm_before = None
                 device = None
                 chain_moved = True
         elif kind == "project":
@@ -196,6 +307,9 @@ def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, fu
             if succeeded(label, result, possible):
                 pending = projected(current, qubit, value)
                 chain = projected(chain, qubit, value)
+                one_step = True
+                input_scale = 1.0
+                norm_before = None
                 device = None
                 chain_moved = True
         elif kind == "reset":
@@ -203,6 +317,10 @@ def run_case(binary, folder, name, memory_qubits, token_qubits, pairs, steps, fu
             if succeeded(label, result, token < 1 << token_qubits) and token != 0:
                 device = moved_slab(device, memory_qubits, token)
                 chain = measured_slab(chain, memory_qubits, token)
+    if returns and device is None:
+        fail(name, "the round trip needs a final full read")
+    elif returns:
+        check_return(f"{name} [{memory_qubits},{token_qubits}]", device, pairs)
 
 
 def random_pairs(dimension, scale=1.0):
@@ -337,6 +455,123 @@ def large_states(case):
     case("large ranged state", 14, 10, pairs, steps, full_reads=False)
 
 
+def normalized_pairs(dimension):
+    pairs = rng.standard_normal((dimension, 2))
+    return (pairs / np.sqrt(np.sum(pairs**2))).astype(np.float32)
+
+
+def every_gate(qubits, pairs, angles):
+    steps = []
+    for qubit in range(qubits):
+        steps += [gate_step(kind, [qubit], next(angles)) for kind in ("rx", "ry", "rz")]
+    for pair in pairs:
+        steps += [gate_step("cz", pair), gate_step("rzz", pair, next(angles))]
+    return steps
+
+
+def gate_basis_inputs(case):
+    angles = itertools.cycle(ANGLES)
+    for basis in range(8):
+        pairs = np.zeros((8, 2), dtype=np.float32)
+        pairs[basis, 0] = 1.0
+        for gate in every_gate(3, [(0, 1), (2, 0), (1, 2)], angles):
+            case("gate on a basis input", 2, 1, pairs, [gate, "norm"])
+
+
+def gate_superpositions(case):
+    angles = itertools.cycle(ANGLES)
+    case("gates from zero", 2, 1, None, every_gate(3, itertools.permutations(range(3), 2), angles))
+    for memory_qubits, token_qubits in [(1, 1), (3, 0), (0, 3), (2, 2), (1, 3), (4, 1)]:
+        qubits = memory_qubits + token_qubits
+        for pairs in (normalized_pairs(1 << qubits), random_pairs(1 << qubits, 3.7)):
+            steps = []
+            for gate in every_gate(qubits, itertools.permutations(range(qubits), 2), angles):
+                steps += [gate, "norm"]
+            case("gates on a phased superposition", memory_qubits, token_qubits, pairs, steps + all_probabilities(qubits))
+    steps = []
+    for angle in ANGLES:
+        for qubit in (0, 3):
+            steps += [gate_step(kind, [qubit], angle) for kind in ("rx", "ry", "rz")]
+        steps += [gate_step("rzz", [0, 3], angle), gate_step("rzz", [2, 1], angle)]
+    case("angle sweep", 2, 2, normalized_pairs(16), steps)
+
+
+def random_gates(qubits, count):
+    gates = []
+    for _ in range(count):
+        kind = str(rng.choice(list(GATES)))
+        targets = [int(qubit) for qubit in rng.choice(qubits, size=GATES[kind], replace=False)]
+        gates.append((kind, targets, np.float32(rng.uniform(-np.pi, np.pi))))
+    return gates
+
+
+def round_trips(case):
+    for memory_qubits, token_qubits, full_reads in [(3, 2, True), (0, 6, True), (5, 3, True), (12, 8, False)]:
+        qubits = memory_qubits + token_qubits
+        dimension = 1 << qubits
+        for pairs in (normalized_pairs(dimension), random_pairs(dimension, 3.7)):
+            gates = random_gates(qubits, 16)
+            steps = [gate_step(*gate) for gate in gates]
+            steps += [gate_step(kind, targets, -angle) for kind, targets, angle in reversed(gates)]
+            if not full_reads:
+                steps.append(f"read:0:{dimension}")
+            case("round trip", memory_qubits, token_qubits, pairs, steps + ["norm"], full_reads=full_reads, returns=True)
+
+
+def large_gates(case):
+    steps = ["rx:0:0.73", "ry:17:-1.21", "rz:11:2.5", "cz:11:12", "rzz:0:17:0.4", "cz:17:0", "rx:12:-0.9", "ry:11:1.3", "rzz:12:11:-2.2", "norm"]
+    case("large gated state", 12, 6, normalized_pairs(1 << 18), steps + all_probabilities(18))
+
+
+def rejected_gates(case):
+    steps = ["rx:5:0.5", "ry:99:0.5", "rz:4294967296:0.5", "rx:-1:0.5", "cz:1:1", "rzz:2:2:0.3", "cz:0:5", "cz:5:0", "rzz:0:7:0.2", "rzz:7:0:0.2"]
+    steps += ["rx:0:nan", "ry:1:inf", "rz:2:-inf", "rzz:0:1:nan", "rzz:1:0:inf", "rx:0:1e39"]
+    case("rejected gates", 3, 2, random_pairs(32), steps + ["norm"])
+    scalar = np.array([[3.0, -4.0]], dtype=np.float32)
+    steps = ["rx:0:0.5", "ry:0:0.5", "rz:0:0.5", "cz:0:1", "cz:0:0", "rzz:0:1:0.5", "rzz:0:0:0.5", "norm"]
+    case("gates on a zero-qubit state", 0, 0, scalar, steps)
+    for memory_qubits in (0, 1):
+        steps = ["cz:0:0", "cz:0:1", "rzz:0:0:0.5", "rzz:1:0:0.5", "rx:1:0.5", "rx:0:0.9", "ry:0:-0.4", "rz:0:1.1", "norm"]
+        case("gates on a one-qubit state", memory_qubits, 1 - memory_qubits, random_pairs(2), steps)
+
+
+def sparse_thirty_qubits(binary):
+    name = "sparse 30 qubits [20,10]"
+    top = 1 << 29
+    gates = [("ry", [0], 0.9), ("rx", [29], 1.3), ("cz", [0, 29]), ("rzz", [0, 29], 0.7), ("rz", [29], -0.4)]
+    gates += [("rzz", [29, 0], -1.9), ("ry", [29], 2.2), ("cz", [29, 0]), ("rx", [0], -0.6), ("rz", [0], 1.7)]
+    empty = ["read:2:6", f"read:{top - 4}:{top}", f"read:{top + 2}:{top + 6}", f"read:{2 * top - 4}:{2 * top}"]
+    operations = []
+    for gate in gates:
+        operations += [gate_step(*gate), "read:0:2", f"read:{top}:{top + 2}"]
+    operations += empty + ["norm"]
+    started = time.perf_counter()
+    done = run(binary, 20, 10, "zero", operations)
+    lines = done.stdout.splitlines()
+    if done.returncode != 0 or len(lines) != len(operations):
+        return fail(name, f"exit {done.returncode}, {len(lines)} of {len(operations)} results: {done.stderr.strip()[:200]}")
+    results = (line.partition(" ")[2] for line in lines)
+    held = np.array([[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+    for gate in gates:
+        step = gate_step(*gate)
+        kind = gate[0]
+        angle = gate_arguments(kind, step.split(":")[1:])[1]
+        local = [min(qubit, 1) for qubit in gate[1]]
+        succeeded(f"{name} {step}", next(results), True)
+        counts["gates"] += 1
+        got = np.concatenate([read_pairs(next(results)), read_pairs(next(results))])
+        if kind == "cz":
+            check_exact(f"{name} {step}", got, negated_where_both_set(held, local))
+        else:
+            check_scaled(f"{name} {step}", got, apply_gate(promote(held), kind, local, angle))
+        held = got
+    for operation in empty:
+        if read_pairs(next(results)).any():
+            fail(f"{name} {operation}", "an amplitude outside the support is not zero")
+    check_reduced(f"{name} norm", next(results), norm_squared(promote(held)))
+    print(f"  ten gates on bits 0 and 29: four amplitudes, 16 zeros and the whole norm compared, {time.perf_counter() - started:.1f} s")
+
+
 def rejected_constructions(binary, folder):
     for memory_qubits, token_qubits in [(31, 0), (0, 31), (16, 15), (30, 1), (40, 40)]:
         started = time.perf_counter()
@@ -368,6 +603,11 @@ def main():
         tiny_branch,
         impossible_and_degenerate,
         large_states,
+        gate_basis_inputs,
+        gate_superpositions,
+        round_trips,
+        large_gates,
+        rejected_gates,
     ]
     started = time.perf_counter()
     with tempfile.TemporaryDirectory() as folder:
@@ -380,6 +620,8 @@ def main():
             before = (counts["processes"], len(failures))
             group(case)
             print(f"{group.__name__}: {counts['processes'] - before[0]} processes, {len(failures) - before[1]} failures")
+        print("sparse_thirty_qubits:")
+        sparse_thirty_qubits(binary)
         print("rejected_constructions:")
         rejected_constructions(binary, folder)
     print(f"seed {SEED}, numpy {np.__version__}, {time.perf_counter() - started:.1f} s")
@@ -392,6 +634,18 @@ def main():
     print(
         f"reductions {counts['reduced']}: worst relative error {worst['reduced_rel']:.3e}, "
         f"tiny-branch cases {worst['tiny_rel']:.3e} (rtol {REDUCE_RTOL:g}, atol 0)"
+    )
+    print(
+        f"gate outputs from inputs with a component above 1, atol times the largest input component: "
+        f"worst absolute error {worst['wide_abs']:.3e}, worst error / tolerance = {worst['wide_ratio']:.4f}"
+    )
+    print(
+        f"gates {counts['gates']}: worst squared-norm drift over {counts['drifts']} single angle gates "
+        f"{worst['drift']:.3e} (limit {NORM_DRIFT:g})"
+    )
+    print(
+        f"round trips {counts['returns']}: worst relative L2 return error {worst['return_error']:.3e}, "
+        f"worst squared-norm drift {worst['return_drift']:.3e} (limit {RETURN_RTOL:g} each)"
     )
     for failure in failures:
         print("FAIL", failure)

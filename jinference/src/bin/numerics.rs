@@ -4,6 +4,7 @@ use std::path::Path;
 
 use jinference::encode;
 use jinference::model::{MemoryOptions, Model, PlacementRequest};
+use jinference::qcircuit::Circuit;
 use jinference::qstate::QuantumState;
 use jinference::tokenizer::added::AddedTokens;
 use jinference::tokenizer::bpe::Bpe;
@@ -112,7 +113,7 @@ fn perplexity(
 
 fn qstate(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [memory_qubits, token_qubits, source, operations @ ..] = args else {
-        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END|rx:Q:ANGLE|ry:Q:ANGLE|rz:Q:ANGLE|cz:A:B|rzz:A:B:ANGLE]...".into());
+        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END|rx:Q:ANGLE|ry:Q:ANGLE|rz:Q:ANGLE|cz:A:B|rzz:A:B:ANGLE|circuit:PATH|circuit-inverse:PATH]...".into());
     };
     let (memory_qubits, token_qubits) = (memory_qubits.parse()?, token_qubits.parse()?);
     let mut state = match source.as_str() {
@@ -137,6 +138,16 @@ fn amplitude_file(path: &str) -> Result<Vec<[f32; 2]>, Box<dyn Error>> {
 }
 
 fn run_operation(state: &mut QuantumState, operation: &str) -> Result<String, Box<dyn Error>> {
+    if let Some(path) = operation.strip_prefix("circuit:") {
+        return Circuit::load(Path::new(path))?
+            .apply(state)
+            .map(|()| "ok".to_string());
+    }
+    if let Some(path) = operation.strip_prefix("circuit-inverse:") {
+        return Circuit::load(Path::new(path))?
+            .apply_inverse(state)
+            .map(|()| "ok".to_string());
+    }
     let fields: Vec<&str> = operation.split(':').collect();
     match fields[..] {
         ["norm"] => Ok(format!("{:e}", state.norm_squared()?)),

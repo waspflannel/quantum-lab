@@ -5,5 +5,6 @@ pub mod timings;
 pub mod tokenizer;
 pub mod weightloader;
 
+pub use gpu::qcircuit;
 pub use gpu::qstate;
 pub use tokenizer::encode::{encode, encode_batch};

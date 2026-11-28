@@ -7,7 +7,7 @@ use cudarc::driver::{CudaFunction, CudaModule, CudaSlice, CudaStream, DriverErro
 use super::kernel_cache::{kernel_module, Family};
 use super::{device_stream, qgate, Launch};
 
-const MAX_QUBITS: u32 = 30;
+pub(super) const MAX_QUBITS: u32 = 30;
 const REDUCE_BLOCKS: usize = 1024;
 const REDUCE_THREADS: u32 = 1024;
 pub(super) const WRITE_THREADS: u32 = 256;
@@ -164,6 +164,10 @@ impl QuantumState {
         self.gates
             .rz_parity(&self.stream, &mut self.amplitudes, first | second, theta)?;
         Ok(())
+    }
+
+    pub(crate) fn register_widths(&self) -> (u32, u32) {
+        (self.memory_qubits, self.token_qubits)
     }
 
     fn allocate(memory_qubits: u32, token_qubits: u32) -> Result<Self, Box<dyn Error>> {

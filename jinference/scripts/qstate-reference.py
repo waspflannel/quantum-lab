@@ -1,5 +1,7 @@
 import argparse
 import itertools
+import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,12 @@ SCALE_RTOL = 2e-6
 REDUCE_RTOL = 1e-11
 NORM_DRIFT = 5e-7
 RETURN_RTOL = 5e-6
+CIRCUIT_L2 = 1e-5
+CIRCUIT_ATOL = 2e-6
+CIRCUIT_RTOL = 1e-5
+CIRCUIT_DRIFT = 1e-5
+LAYOUT = "brickwall_xyz_rzz"
+FIVE_QUBIT_PAIRS = [[(0, 1), (2, 3)], [(1, 2), (3, 4)]]
 GATES = {"rx": 1, "ry": 1, "rz": 1, "cz": 2, "rzz": 2}
 MUTATING = ("project", "renormalize", "reset", *GATES)
 ANGLES = [0.0, 0.73, -1.21, np.pi, 2.0**-10 - np.pi, 2.0 * np.pi]
@@ -22,6 +30,9 @@ rng = np.random.default_rng(SEED)
 counts = {"processes": 0, "exact": 0, "scaled": 0, "reduced": 0, "errors": 0, "gates": 0, "drifts": 0, "returns": 0}
 worst = {"scaled_abs": 0.0, "scaled_ratio": 0.0, "reduced_rel": 0.0, "tiny_rel": 0.0}
 worst.update({"wide_abs": 0.0, "wide_ratio": 0.0, "drift": 0.0, "return_error": 0.0, "return_drift": 0.0})
+counts.update({"circuits": 0, "circuit_exact": 0, "circuit_rejections": 0, "circuit_launches": 0})
+worst.update({"circuit_l2": 0.0, "circuit_ratio": 0.0, "circuit_abs": 0.0, "circuit_drift": 0.0})
+worst.update({"circuit_return_l2": 0.0, "circuit_return_drift": 0.0})
 failures = []
 
 
@@ -590,6 +601,302 @@ def rejected_constructions(binary, folder):
             fail(f"upload of {count} amplitudes", f"exit {done.returncode}: {done.stderr.strip()[:200]}")
 
 
+def brick_pairs(qubits, layer):
+    return [(first, first + 1) for first in range(layer % 2, qubits - 1, 2)]
+
+
+def angle_count(qubits, depth):
+    return 3 * qubits * depth + (depth + 1) // 2 * (qubits // 2) + depth // 2 * (max(qubits - 1, 0) // 2)
+
+
+def circuit_bytes(header, angles):
+    text = json.dumps(header, separators=(",", ":")).encode()
+    return b"QSEQ" + struct.pack("<I", len(text)) + text + np.asarray(angles, dtype="<f4").tobytes()
+
+
+def write_circuit(path, memory_qubits, token_qubits, depth, angles):
+    header = {"version": 1, "layout": LAYOUT, "n_m": memory_qubits, "n_v": token_qubits, "depth": depth}
+    Path(path).write_bytes(circuit_bytes(header, angles))
+    return str(path)
+
+
+def read_circuit(path):
+    data = Path(path).read_bytes()
+    assert data[:4] == b"QSEQ"
+    length = struct.unpack("<I", data[4:8])[0]
+    header = json.loads(data[8 : 8 + length])
+    angles = np.frombuffer(data[8 + length :], dtype="<f4")
+    return header, angles
+
+
+def circuit_steps(path, pair_lists=None):
+    header, angles = read_circuit(path)
+    qubits = header["n_m"] + header["n_v"]
+    steps = []
+    for layer in range(header["depth"] if qubits else 0):
+        for qubit in range(qubits):
+            steps += [(kind, [qubit]) for kind in ("rx", "ry", "rz")]
+        pairs = pair_lists[layer] if pair_lists else brick_pairs(qubits, layer)
+        steps += [("rzz", list(pair)) for pair in pairs]
+    if len(steps) != len(angles):
+        raise ValueError(f"{path}: {len(angles)} angles for {len(steps)} gates")
+    return [(kind, targets, angle) for (kind, targets), angle in zip(steps, angles)]
+
+
+def circuit_reference(state, steps, inverse=False):
+    if inverse:
+        steps = [(kind, targets, -angle) for kind, targets, angle in reversed(steps)]
+    for kind, targets, angle in steps:
+        state = apply_gate(state, kind, targets, angle)
+    return state
+
+
+def circuit_process(binary, folder, label, memory_qubits, token_qubits, pairs, operations):
+    source = folder / "state.bin"
+    pairs.astype("<f4").tofile(source)
+    done = run(binary, memory_qubits, token_qubits, str(source), operations)
+    lines = done.stdout.splitlines()
+    if done.returncode != 0 or len(lines) != len(operations):
+        fail(label, f"exit {done.returncode}, {len(lines)} of {len(operations)} results: {done.stderr.strip()[:200]}")
+        return None
+    results = []
+    for operation, line in zip(operations, lines):
+        if not line.startswith(operation + " "):
+            fail(label, f"result line {line[:80]!r} is not for {operation}")
+            return None
+        results.append(line[len(operation) + 1 :])
+    return results
+
+
+def check_circuit(label, got, reference, start):
+    counts["circuits"] += 1
+    if got.shape != (start.size, 2):
+        return fail(label, f"read {got.shape[0]} amplitudes, expected {start.size}")
+    got_state = promote(got)
+    input_norm = float(np.linalg.norm(start))
+    l2 = float(np.linalg.norm(got_state - reference) / np.linalg.norm(reference))
+    expected = as_pairs(reference)
+    error = np.abs(got.astype(np.float64) - expected)
+    ratio = float((error / (CIRCUIT_ATOL * input_norm + CIRCUIT_RTOL * np.abs(expected))).max())
+    drift = abs(norm_squared(got_state) - input_norm**2) / input_norm**2
+    worst["circuit_l2"] = max(worst["circuit_l2"], l2)
+    worst["circuit_ratio"] = max(worst["circuit_ratio"], ratio)
+    worst["circuit_abs"] = max(worst["circuit_abs"], float(error.max()))
+    worst["circuit_drift"] = max(worst["circuit_drift"], drift)
+    if not (l2 <= CIRCUIT_L2 and ratio <= 1.0 and drift <= CIRCUIT_DRIFT):
+        fail(label, f"relative L2 {l2:.3e}, component error {ratio:.3f} of the tolerance, squared-norm drift {drift:.3e}")
+
+
+def check_circuit_return(label, got, pairs):
+    start, end = promote(pairs), promote(got)
+    worst["circuit_return_l2"] = max(worst["circuit_return_l2"], float(np.linalg.norm(end - start) / np.linalg.norm(start)))
+    worst["circuit_return_drift"] = max(worst["circuit_return_drift"], abs(norm_squared(end) - norm_squared(start)) / norm_squared(start))
+    check_circuit(label, got, start, start)
+
+
+def check_unchanged(label, got, pairs):
+    counts["circuit_exact"] += 1
+    if got.shape != pairs.shape or not np.array_equal(got.view(np.uint32), pairs.view(np.uint32)):
+        fail(label, "amplitudes are not bit-identical to the input")
+
+
+def nonzero_pairs(dimension, scale=1.0):
+    pairs = random_pairs(dimension, scale)
+    pairs[pairs == 0.0] = 0.5
+    return pairs
+
+
+def forward_inverse_round_trip(binary, folder, label, memory_qubits, token_qubits, pairs, path, pair_lists=None):
+    read = f"read:0:{pairs.shape[0]}"
+    steps = circuit_steps(path, pair_lists)
+    counts["circuit_launches"] += 4 * len(steps)
+    start = promote(pairs)
+    forward = circuit_reference(start, steps)
+    inverse = circuit_reference(start, steps, inverse=True)
+    for direction, operation, reference in (("forward", "circuit", forward), ("inverse", "circuit-inverse", inverse)):
+        operations = [f"{operation}:{path}", read]
+        results = circuit_process(binary, folder, f"{label} {direction}", memory_qubits, token_qubits, pairs, operations)
+        if results and succeeded(f"{label} {direction}", results[0], True):
+            check_circuit(f"{label} {direction}", read_pairs(results[1]), reference, start)
+    operations = [f"circuit:{path}", read, f"circuit-inverse:{path}", read]
+    results = circuit_process(binary, folder, f"{label} round trip", memory_qubits, token_qubits, pairs, operations)
+    if results and succeeded(label, results[0], True) and succeeded(label, results[2], True):
+        check_circuit(f"{label} round trip forward", read_pairs(results[1]), forward, start)
+        check_circuit_return(f"{label} round trip", read_pairs(results[3]), pairs)
+
+
+def circuit_angles(qubits, depth):
+    return rng.uniform(-2.0 * np.pi, 2.0 * np.pi, angle_count(qubits, depth)).astype(np.float32)
+
+
+def circuit_counts_and_pairs(binary, folder):
+    for qubits in range(9):
+        for depth in range(10):
+            path = write_circuit(folder / "count.qseq", qubits, 0, depth, np.zeros(angle_count(qubits, depth)))
+            if len(circuit_steps(path)) != angle_count(qubits, depth):
+                fail(f"angle count n={qubits} d={depth}", "the formula and the enumeration disagree")
+    enumerated = [brick_pairs(5, layer) for layer in range(2)]
+    if enumerated != FIVE_QUBIT_PAIRS:
+        fail("five-qubit pairs", f"enumerated {enumerated}")
+    print(f"  angle formula equals the enumerated gate count for n 0..8, depth 0..9; five-qubit pairs {FIVE_QUBIT_PAIRS}")
+
+
+def circuit_ordering(binary, folder):
+    angles = (np.arange(1, angle_count(5, 2) + 1) * 0.0937 - 1.6).astype(np.float32)
+    if len(set(angles.tolist())) != angles.size:
+        fail("ordering fixture", "angles are not distinct")
+    path = write_circuit(folder / "ordering fixture.qseq", 3, 2, 2, angles)
+    for pairs in (nonzero_pairs(32), nonzero_pairs(32, 3.7)):
+        forward_inverse_round_trip(binary, folder, "ordering fixture [3,2] depth 2", 3, 2, pairs, path, FIVE_QUBIT_PAIRS)
+
+
+def circuit_identity(binary, folder):
+    shapes = [(3, 2, 1), (3, 2, 2), (3, 3, 7), (2, 2, 8), (1, 0, 3), (0, 1, 2), (4, 0, 2), (0, 4, 3)]
+    shapes += [(3, 2, 0), (0, 0, 0), (0, 0, 5), (0, 0, 4294967295)]
+    for memory_qubits, token_qubits, depth in shapes:
+        label = f"identity [{memory_qubits},{token_qubits}] depth {depth}"
+        qubits = memory_qubits + token_qubits
+        path = write_circuit(folder / "zero angles.qseq", memory_qubits, token_qubits, depth, np.zeros(angle_count(qubits, depth)))
+        pairs = nonzero_pairs(1 << qubits, 2.3)
+        read = f"read:0:{1 << qubits}"
+        operations = [f"circuit:{path}", read, f"circuit-inverse:{path}", read]
+        results = circuit_process(binary, folder, label, memory_qubits, token_qubits, pairs, operations)
+        if results and succeeded(label, results[0], True) and succeeded(label, results[2], True):
+            check_unchanged(label + " forward", read_pairs(results[1]), pairs)
+            check_unchanged(label + " round trip", read_pairs(results[3]), pairs)
+
+
+def circuit_random(binary, folder):
+    shapes = [(2, 2), (3, 2), (3, 3), (1, 0), (0, 1), (4, 0), (0, 4), (1, 1), (2, 5), (8, 6)]
+    for memory_qubits, token_qubits in shapes:
+        qubits = memory_qubits + token_qubits
+        for depth in (1, 2, 8) if qubits < 10 else (1, 4):
+            path = write_circuit(folder / "random angles.qseq", memory_qubits, token_qubits, depth, circuit_angles(qubits, depth))
+            for scale, pairs in (("normalized", normalized_pairs(1 << qubits)), ("scale 3.7", random_pairs(1 << qubits, 3.7))):
+                label = f"random [{memory_qubits},{token_qubits}] depth {depth} {scale}"
+                forward_inverse_round_trip(binary, folder, label, memory_qubits, token_qubits, pairs, path)
+
+
+def malformed_files():
+    header = {"version": 1, "layout": LAYOUT, "n_m": 3, "n_v": 2, "depth": 2}
+    angles = circuit_angles(5, 2)
+    good = circuit_bytes(header, angles)
+    text = json.dumps(header, separators=(",", ":")).encode()
+
+    def raw(header_bytes, payload=angles.tobytes()):
+        return b"QSEQ" + struct.pack("<I", len(header_bytes)) + header_bytes + payload
+
+    def changed(**fields):
+        return circuit_bytes({**header, **fields}, angles)
+
+    def without(field):
+        return circuit_bytes({key: value for key, value in header.items() if key != field}, angles)
+
+    def last_angle(value):
+        bad = angles.copy()
+        bad[-1] = value
+        return circuit_bytes(header, bad)
+
+    files = {
+        "empty file": b"",
+        "three magic bytes": b"QSE",
+        "bad magic": b"QSEX" + good[4:],
+        "lowercase magic": b"qseq" + good[4:],
+        "truncated length": b"QSEQ\x10\x00",
+        "header longer than the file": b"QSEQ" + struct.pack("<I", len(text) + 4096) + text,
+        "header length 2^32-1": b"QSEQ" + struct.pack("<I", 0xFFFFFFFF) + text[:10],
+        "incomplete JSON": raw(text[:-1]),
+        "empty JSON": raw(b""),
+        "JSON array": raw(b"[1,3,2,2]"),
+        "invalid UTF-8": raw(text.replace(b"brickwall", b"brick\xffwall")),
+        "trailing JSON garbage": raw(text + b"x"),
+        "missing depth": without("depth"),
+        "missing layout": without("layout"),
+        "missing version": without("version"),
+        "unknown field": changed(extra=0),
+        "duplicate n_m": raw(text.replace(b'"n_m":3,', b'"n_m":3,"n_m":3,')),
+        "version 2": changed(version=2),
+        "version 0": changed(version=0),
+        "version string": changed(version="1"),
+        "layout cz": changed(layout="brickwall_xyz_cz"),
+        "layout number": changed(layout=1),
+        "negative n_m": changed(n_m=-1),
+        "fractional n_v": changed(n_v=1.5),
+        "n_m above u32": changed(n_m=1 << 32),
+        "31 qubits": changed(n_m=21, n_v=10),
+        "u32 overflow widths": changed(n_m=0xFFFFFFFF, n_v=1),
+        "negative depth": changed(depth=-1),
+        "depth above u32": changed(depth=1 << 32),
+        "null depth": changed(depth=None),
+        "payload short by one angle": good[:-4],
+        "payload short by one byte": good[:-1],
+        "empty payload": raw(text, b""),
+        "payload surplus angle": good + b"\x00\x00\x80\x3f",
+        "payload surplus byte": good + b"\x00",
+        "depth 3 for a depth-2 payload": changed(depth=3),
+        "depth 1 for a depth-2 payload": changed(depth=1),
+        "NaN in the final slot": last_angle(np.nan),
+        "+Inf in the final slot": last_angle(np.inf),
+        "-Inf in the final slot": last_angle(-np.inf),
+    }
+    return files, len(angles)
+
+
+def circuit_rejections(binary, folder):
+    files, count = malformed_files()
+    pairs = nonzero_pairs(32)
+    names, operations = [], []
+    for index, (name, data) in enumerate(files.items()):
+        path = folder / f"bad {index:02d}.qseq"
+        path.write_bytes(data)
+        names += [name] * 2
+        operations += [f"circuit:{path}", "read:0:32", f"circuit-inverse:{path}", "read:0:32"]
+    names.append("missing file")
+    operations += [f"circuit:{folder / 'no such file.qseq'}", "read:0:32"]
+    loads = set(names)
+    mismatched = [
+        ("split [2,3] depth 2", write_circuit(folder / "split 2 3.qseq", 2, 3, 2, circuit_angles(5, 2))),
+        ("split [2,3] depth 0", write_circuit(folder / "split 2 3 depth 0.qseq", 2, 3, 0, [])),
+        ("split [5,0] depth 1", write_circuit(folder / "split 5 0.qseq", 5, 0, 1, circuit_angles(5, 1))),
+        ("width [4,2] depth 1", write_circuit(folder / "split 4 2.qseq", 4, 2, 1, circuit_angles(6, 1))),
+    ]
+    for name, path in mismatched:
+        names += [name] * 2
+        operations += [f"circuit:{path}", "read:0:32", f"circuit-inverse:{path}", "read:0:32"]
+    results = circuit_process(binary, folder, "rejections", 3, 2, pairs, operations)
+    if not results:
+        return
+    shown = set()
+    for index in range(0, len(operations), 2):
+        operation, result = operations[index], results[index]
+        name = names[index // 2]
+        label = f"rejected {name}: {operation.split(':')[0]}"
+        counts["circuit_rejections"] += 1
+        check_unchanged(label, read_pairs(results[index + 1]), pairs)
+        succeeded(label, result, False)
+        if not result.startswith("error "):
+            continue
+        if name not in shown:
+            shown.add(name)
+            print(f"  {name}: {result.replace(str(folder), '<dir>')[:160]}")
+        if name in loads and operation.split(":", 1)[1] not in result:
+            fail(label, "the error does not name the file")
+    for name, needle in (("payload short by one angle", f"{count} angles"), ("NaN in the final slot", f"angle {count - 1} ")):
+        result = results[2 * names.index(name)]
+        if needle not in result:
+            fail(f"rejected {name}", f"the error does not say {needle!r}")
+
+
+def circuits(binary, folder):
+    folder = folder / "circuit files with spaces"
+    folder.mkdir()
+    for group in (circuit_counts_and_pairs, circuit_ordering, circuit_identity, circuit_random, circuit_rejections):
+        before = (counts["processes"], len(failures))
+        print(f"{group.__name__}:")
+        group(binary, folder)
+        print(f"  {counts['processes'] - before[0]} processes, {len(failures) - before[1]} failures")
+
+
 def main():
     default_binary = Path(__file__).resolve().parent.parent / "target" / "release" / "numerics.exe"
     parser = argparse.ArgumentParser()
@@ -624,6 +931,7 @@ def main():
         sparse_thirty_qubits(binary)
         print("rejected_constructions:")
         rejected_constructions(binary, folder)
+        circuits(binary, folder)
     print(f"seed {SEED}, numpy {np.__version__}, {time.perf_counter() - started:.1f} s")
     print(f"processes {counts['processes']}, expected errors {counts['errors']}")
     print(f"exact comparisons {counts['exact']} (bit-identical required)")
@@ -646,6 +954,20 @@ def main():
     print(
         f"round trips {counts['returns']}: worst relative L2 return error {worst['return_error']:.3e}, "
         f"worst squared-norm drift {worst['return_drift']:.3e} (limit {RETURN_RTOL:g} each)"
+    )
+    print(
+        f"circuits {counts['circuits']} compared, {counts['circuit_launches']} gates launched: worst relative L2 "
+        f"{worst['circuit_l2']:.3e} (limit {CIRCUIT_L2:g}), worst component error / (atol {CIRCUIT_ATOL:g} * |input| "
+        f"+ rtol {CIRCUIT_RTOL:g} * |reference|) = {worst['circuit_ratio']:.4f} ({worst['circuit_abs']:.3e} absolute), "
+        f"worst squared-norm drift {worst['circuit_drift']:.3e} (limit {CIRCUIT_DRIFT:g})"
+    )
+    print(
+        f"circuit round trips: worst relative L2 to the input {worst['circuit_return_l2']:.3e}, "
+        f"squared-norm drift {worst['circuit_return_drift']:.3e}"
+    )
+    print(
+        f"circuit identities and rejections: {counts['circuit_exact']} bit-identical reads, "
+        f"{counts['circuit_rejections']} rejected operations"
     )
     for failure in failures:
         print("FAIL", failure)

@@ -31,6 +31,7 @@ use kv::{GpuCache, KvCache, PromptCache};
 use placement::Plan;
 pub use placement::{fit_context, Footprint, PlacementRequest};
 pub use sampler::Sampler;
+pub(crate) use sampler::SplitMix64;
 use weights::{GpuLayerWeights, Head, HostMatrix, LayerWeights};
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);

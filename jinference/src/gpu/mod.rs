@@ -6,6 +6,7 @@ pub mod mmq;
 pub mod norm;
 pub mod prefill;
 pub mod qcircuit;
+pub mod qdecode;
 mod qgate;
 pub mod qstate;
 pub mod sampling;

@@ -5,6 +5,7 @@ use std::path::Path;
 use jinference::encode;
 use jinference::model::{MemoryOptions, Model, PlacementRequest};
 use jinference::qcircuit::Circuit;
+use jinference::qdecode::{decode, BornSampler, DecodeOutcome, DecodeOutput, TokenScore};
 use jinference::qstate::QuantumState;
 use jinference::tokenizer::added::AddedTokens;
 use jinference::tokenizer::bpe::Bpe;
@@ -113,15 +114,20 @@ fn perplexity(
 
 fn qstate(args: &[String]) -> Result<(), Box<dyn Error>> {
     let [memory_qubits, token_qubits, source, operations @ ..] = args else {
-        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END|rx:Q:ANGLE|ry:Q:ANGLE|rz:Q:ANGLE|cz:A:B|rzz:A:B:ANGLE|circuit:PATH|circuit-inverse:PATH]...".into());
+        return Err("usage: numerics qstate memory_qubits token_qubits zero|amplitudes.bin [norm|renormalize|probability:Q|project:Q:0|project:Q:1|reset:TOKEN|read:START:END|rx:Q:ANGLE|ry:Q:ANGLE|rz:Q:ANGLE|cz:A:B|rzz:A:B:ANGLE|circuit:PATH|circuit-inverse:PATH|decode:SEED|same:COUNT:IDS:PATH]...".into());
     };
     let (memory_qubits, token_qubits) = (memory_qubits.parse()?, token_qubits.parse()?);
     let mut state = match source.as_str() {
         "zero" => QuantumState::zero(memory_qubits, token_qubits)?,
         path => QuantumState::from_amplitudes(memory_qubits, token_qubits, &amplitude_file(path)?)?,
     };
+    let mut sampler = BornSampler::new(0);
     for operation in operations {
-        match run_operation(&mut state, operation) {
+        let result = match operation.strip_prefix("decode:") {
+            Some(fields) => run_decode(&mut state, &mut sampler, fields),
+            None => run_operation(&mut state, operation),
+        };
+        match result {
             Ok(result) => println!("{operation} {result}"),
             Err(error) => println!("{operation} error {error}"),
         }
@@ -177,6 +183,57 @@ fn run_operation(state: &mut QuantumState, operation: &str) -> Result<String, Bo
         ["read", start, end] => Ok(hex(&state.read_amplitudes(start.parse()?..end.parse()?)?)),
         _ => Err("unknown operation".into()),
     }
+}
+
+fn run_decode(
+    state: &mut QuantumState,
+    sampler: &mut BornSampler,
+    fields: &str,
+) -> Result<String, Box<dyn Error>> {
+    let [seed, count, ids, path] = fields.splitn(4, ':').collect::<Vec<_>>()[..] else {
+        return Err("decode needs SEED|same:COUNT:IDS:PATH".into());
+    };
+    if seed != "same" {
+        *sampler = BornSampler::new(seed.parse()?);
+    }
+    let prompt = ids
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<u32>, _>>()?;
+    let circuit = Circuit::load(Path::new(path))?;
+    Ok(
+        match decode(&circuit, state, &prompt, count.parse()?, sampler)? {
+            DecodeOutcome::Complete(output) => format!("complete {}", transcript(&output)),
+            DecodeOutcome::ImpossiblePrompt {
+                accepted,
+                index,
+                id,
+            } => format!("impossible index={index} id={id} {}", transcript(&accepted)),
+        },
+    )
+}
+
+fn transcript(output: &DecodeOutput) -> String {
+    let scores = |tokens: &[TokenScore]| {
+        tokens
+            .iter()
+            .map(|token| {
+                format!(
+                    "{}/{:e}/{:e}",
+                    token.id, token.probability, token.log_probability
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "prompt={} generated={} prompt_log={:e} generated_log={:e}",
+        scores(&output.prompt),
+        scores(&output.generated),
+        output.prompt_log_probability,
+        output.generated_log_probability
+    )
 }
 
 fn hex(amplitudes: &[[f32; 2]]) -> String {

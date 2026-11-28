@@ -102,7 +102,7 @@ impl Circuit {
         })
     }
 
-    fn check_widths(&self, state: &QuantumState) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn check_widths(&self, state: &QuantumState) -> Result<(), Box<dyn Error>> {
         let (memory_qubits, token_qubits) = state.register_widths();
         if (memory_qubits, token_qubits) != (self.memory_qubits, self.token_qubits) {
             return Err(format!(

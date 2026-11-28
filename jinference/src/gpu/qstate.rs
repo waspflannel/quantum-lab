@@ -43,9 +43,7 @@ pub struct QuantumState {
 impl QuantumState {
     pub fn zero(memory_qubits: u32, token_qubits: u32) -> Result<Self, Box<dyn Error>> {
         let mut state = Self::allocate(memory_qubits, token_qubits)?;
-        state.stream.memset_zeros(&mut state.amplitudes)?;
-        let first_amplitude = &mut state.amplitudes.slice_mut(..2);
-        state.stream.memcpy_htod(&[1.0f32, 0.0], first_amplitude)?;
+        state.load_memory_slab(&[[1.0, 0.0]])?;
         Ok(state)
     }
 
@@ -75,13 +73,7 @@ impl QuantumState {
             return Err(format!("amplitudes {range:?} are outside a state of {dimension}").into());
         }
         let mut values = vec![[0.0f32; 2]; range.len()];
-        if range.is_empty() {
-            return Ok(values);
-        }
-        let device = self.amplitudes.slice(2 * range.start..2 * range.end);
-        self.stream
-            .memcpy_dtoh(&device, values.as_flattened_mut())?;
-        self.stream.synchronize()?;
+        self.copy_amplitudes(range.start, &mut values)?;
         Ok(values)
     }
 
@@ -96,16 +88,13 @@ impl QuantumState {
     }
 
     pub fn probability_one(&mut self, qubit: u32) -> Result<f64, Box<dyn Error>> {
-        let mask = self.qubit_mask(qubit)?;
-        let [zero, one] = self.branch_weights(mask)?;
+        let [zero, one] = self.qubit_weights(qubit)?;
         Ok(one / (zero + one))
     }
 
     pub fn project(&mut self, qubit: u32, value: bool) -> Result<(), Box<dyn Error>> {
-        let mask = self.qubit_mask(qubit)?;
-        let weights = self.branch_weights(mask)?;
-        let kept = if value { mask } else { 0 };
-        self.scale_branch(mask, kept, weights[usize::from(value)])
+        let weights = self.qubit_weights(qubit)?;
+        self.keep_branch(qubit, value, weights[usize::from(value)])
     }
 
     pub fn reset_measured_token(&mut self, token_id: u32) -> Result<(), Box<dyn Error>> {
@@ -170,6 +159,34 @@ impl QuantumState {
         (self.memory_qubits, self.token_qubits)
     }
 
+    pub(crate) fn qubit_weights(&mut self, qubit: u32) -> Result<[f64; 2], Box<dyn Error>> {
+        let mask = self.qubit_mask(qubit)?;
+        self.branch_weights(mask)
+    }
+
+    pub(crate) fn keep_branch(
+        &mut self,
+        qubit: u32,
+        value: bool,
+        weight: f64,
+    ) -> Result<(), Box<dyn Error>> {
+        let mask = self.qubit_mask(qubit)?;
+        let kept = if value { mask } else { 0 };
+        self.scale_branch(mask, kept, weight)
+    }
+
+    pub(crate) fn save_memory_slab(&self, slab: &mut Vec<[f32; 2]>) -> Result<(), Box<dyn Error>> {
+        slab.resize(1 << self.memory_qubits, [0.0; 2]);
+        self.copy_amplitudes(0, slab)
+    }
+
+    pub(crate) fn load_memory_slab(&mut self, slab: &[[f32; 2]]) -> Result<(), Box<dyn Error>> {
+        self.stream.memset_zeros(&mut self.amplitudes)?;
+        let memory = &mut self.amplitudes.slice_mut(..2 * slab.len());
+        self.stream.memcpy_htod(slab.as_flattened(), memory)?;
+        Ok(())
+    }
+
     fn allocate(memory_qubits: u32, token_qubits: u32) -> Result<Self, Box<dyn Error>> {
         let qubits = memory_qubits + token_qubits;
         if qubits > MAX_QUBITS {
@@ -189,6 +206,17 @@ impl QuantumState {
             kernels: Kernels::load(&module)?,
             gates: qgate::Kernels::load(&module)?,
         })
+    }
+
+    fn copy_amplitudes(&self, start: usize, values: &mut [[f32; 2]]) -> Result<(), Box<dyn Error>> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let device = self.amplitudes.slice(2 * start..2 * (start + values.len()));
+        self.stream
+            .memcpy_dtoh(&device, values.as_flattened_mut())?;
+        self.stream.synchronize()?;
+        Ok(())
     }
 
     fn dimension(&self) -> usize {

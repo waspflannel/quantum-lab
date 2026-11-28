@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import itertools
 import json
 import struct
@@ -20,6 +21,14 @@ CIRCUIT_L2 = 1e-5
 CIRCUIT_ATOL = 2e-6
 CIRCUIT_RTOL = 1e-5
 CIRCUIT_DRIFT = 1e-5
+DECODE_ATOL = 2e-6
+DECODE_RTOL = 1e-5
+DECODE_LOG = 1e-4
+DECODE_L2 = 1e-5
+DECODE_SUM = 1e-12
+TINY_RTOL = 1e-5
+HISTORY_SPREAD = 1e-2
+MASK64 = (1 << 64) - 1
 LAYOUT = "brickwall_xyz_rzz"
 FIVE_QUBIT_PAIRS = [[(0, 1), (2, 3)], [(1, 2), (3, 4)]]
 GATES = {"rx": 1, "ry": 1, "rz": 1, "cz": 2, "rzz": 2}
@@ -33,6 +42,10 @@ worst.update({"wide_abs": 0.0, "wide_ratio": 0.0, "drift": 0.0, "return_error": 
 counts.update({"circuits": 0, "circuit_exact": 0, "circuit_rejections": 0, "circuit_launches": 0})
 worst.update({"circuit_l2": 0.0, "circuit_ratio": 0.0, "circuit_abs": 0.0, "circuit_drift": 0.0})
 worst.update({"circuit_return_l2": 0.0, "circuit_return_drift": 0.0})
+counts.update({"decodes": 0, "decode_tokens": 0, "sequences": 0, "decode_exact": 0, "impossible": 0})
+worst.update({"decode_ratio": 0.0, "decode_log": 0.0, "decode_l2": 0.0, "decode_sum": 0.0, "decode_total": 0.0})
+worst.update({"sequence_ratio": 0.0, "sequence_total": 0.0, "conditional_sum": 0.0, "tiny_prob": 0.0, "tiny_log": 0.0})
+worst.update({"history": None})
 failures = []
 
 
@@ -653,7 +666,10 @@ def circuit_reference(state, steps, inverse=False):
 
 def circuit_process(binary, folder, label, memory_qubits, token_qubits, pairs, operations):
     source = folder / "state.bin"
-    pairs.astype("<f4").tofile(source)
+    if pairs is None:
+        source = "zero"
+    else:
+        pairs.astype("<f4").tofile(source)
     done = run(binary, memory_qubits, token_qubits, str(source), operations)
     lines = done.stdout.splitlines()
     if done.returncode != 0 or len(lines) != len(operations):
@@ -897,6 +913,386 @@ def circuits(binary, folder):
         print(f"  {counts['processes'] - before[0]} processes, {len(failures) - before[1]} failures")
 
 
+class SplitMix64:
+    def __init__(self, seed):
+        self.state = seed & MASK64
+
+    def next_f64(self):
+        self.state = (self.state + 0x9E3779B97F4A7C15) & MASK64
+        z = self.state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
+        return ((z ^ (z >> 31)) >> 11) / float(1 << 53)
+
+
+def draw_bit(sampler, zero, one):
+    uniform = sampler.next_f64()
+    return one > 0.0 and (zero == 0.0 or uniform < one / (zero + one))
+
+
+def token_weights(state, memory_qubits):
+    slabs = state.reshape(-1, 1 << memory_qubits)
+    return np.sum(slabs.real**2 + slabs.imag**2, axis=1)
+
+
+def reference_token(state, steps, memory_qubits, token_qubits, choose):
+    before = norm_squared(state)
+    state = circuit_reference(state, steps)
+    weights = token_weights(state, memory_qubits) / before
+    tokens = np.arange(weights.size)
+    token, log_probability = 0, 0.0
+    for bit in range(token_qubits):
+        consistent = (tokens & ((1 << bit) - 1)) == token
+        branch = [float(weights[consistent & ((tokens >> bit & 1) == value)].sum()) for value in (0, 1)]
+        value = int(choose(bit, branch))
+        if branch[value] == 0.0:
+            return None, weights
+        log_probability += np.log(branch[value] / (branch[0] + branch[1]))
+        token |= value << bit
+    collapsed = np.zeros_like(state).reshape(-1, 1 << memory_qubits)
+    collapsed[0] = state.reshape(-1, 1 << memory_qubits)[token] / np.sqrt(weights[token] * before)
+    return (token, float(log_probability), collapsed.ravel()), weights
+
+
+def reference_decode(state, steps, memory_qubits, token_qubits, prompt, generate, sampler):
+    transcript = {"status": "complete", "prompt": [], "generated": [], "weights": []}
+    for index, token in enumerate(prompt):
+        scored, weights = reference_token(state, steps, memory_qubits, token_qubits, lambda bit, _: token >> bit & 1)
+        transcript["weights"].append(weights)
+        if scored is None:
+            transcript.update(status="impossible", index=index, id=token)
+            return transcript, state
+        transcript["prompt"].append(scored[:2])
+        state = scored[2]
+    for _ in range(generate):
+        scored, weights = reference_token(state, steps, memory_qubits, token_qubits, lambda bit, branch: draw_bit(sampler, *branch))
+        transcript["weights"].append(weights)
+        transcript["generated"].append(scored[:2])
+        state = scored[2]
+    return transcript, state
+
+
+def parse_transcript(result):
+    status, *fields = result.split(" ")
+    values = dict(field.split("=", 1) for field in fields)
+
+    def scores(text):
+        items = (item.split("/") for item in text.split(",") if item)
+        return [(int(token), float(probability), float(log)) for token, probability, log in items]
+
+    parsed = {"status": status, "prompt": scores(values["prompt"]), "generated": scores(values["generated"])}
+    parsed.update(prompt_log=float(values["prompt_log"]), generated_log=float(values["generated_log"]))
+    parsed.update(index=int(values.get("index", -1)), id=int(values.get("id", -1)))
+    return parsed
+
+
+def decode_operation(seed, count, prompt, path):
+    return f"decode:{seed}:{count}:{','.join(map(str, prompt))}:{path}"
+
+
+def decode_fixture(folder, name, memory_qubits, token_qubits, depth, fixed=()):
+    qubits = memory_qubits + token_qubits
+    angles = rng.uniform(-np.pi, np.pi, angle_count(qubits, depth)).astype(np.float32)
+    for layer, qubit, kind, angle in fixed:
+        angles[angle_count(qubits, layer) + 3 * qubit + kind] = angle
+    path = write_circuit(folder / f"{name}.qseq", memory_qubits, token_qubits, depth, angles)
+    digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    print(f"  fixture {name!r} [{memory_qubits},{token_qubits}] depth {depth}: sha256 {digest}")
+    return path
+
+
+def memory_state(memory_qubits, token_qubits):
+    pairs = np.zeros((1 << (memory_qubits + token_qubits), 2), dtype=np.float32)
+    pairs[: 1 << memory_qubits] = normalized_pairs(1 << memory_qubits)
+    return pairs
+
+
+def start_state(pairs, qubits):
+    if pairs is not None:
+        return promote(pairs)
+    return np.eye(1 << qubits, dtype=np.complex128)[0]
+
+
+def check_scores(label, got, expected, tiny):
+    if [score[0] for score in got] != [score[0] for score in expected]:
+        return fail(label, f"ids {[score[0] for score in got]} differ from the reference {[score[0] for score in expected]}")
+    for (token, probability, log_probability), (_, reference_log) in zip(got, expected):
+        counts["decode_tokens"] += 1
+        reference = float(np.exp(reference_log))
+        log_error = abs(log_probability - reference_log)
+        if abs(probability - np.exp(log_probability)) > 1e-14 * probability:
+            fail(label, f"token {token}: probability {probability!r} is not exp of its log score {log_probability!r}")
+        if tiny:
+            relative = abs(probability - reference) / reference
+            worst["tiny_prob"] = max(worst["tiny_prob"], relative)
+            worst["tiny_log"] = max(worst["tiny_log"], log_error)
+            within = relative <= TINY_RTOL and log_error <= DECODE_LOG
+        else:
+            ratio = abs(probability - reference) / (DECODE_ATOL + DECODE_RTOL * reference)
+            worst["decode_ratio"] = max(worst["decode_ratio"], ratio)
+            worst["decode_log"] = max(worst["decode_log"], log_error)
+            within = ratio <= 1.0 and log_error <= DECODE_LOG
+        if not within:
+            fail(label, f"token {token}: probability {probability!r}, log {log_probability!r}; reference {reference!r}, {reference_log!r}")
+
+
+def check_decode(label, result, transcript, read=None, reference_state=None, memory_qubits=0, tiny=False):
+    counts["decodes"] += 1
+    if not succeeded(label, result, True):
+        return None
+    got = parse_transcript(result)
+    outcome = (transcript["status"], transcript.get("index", -1), transcript.get("id", -1))
+    if (got["status"], got["index"], got["id"]) != outcome:
+        fail(label, f"outcome {got['status']} {got['index']} {got['id']}, reference {outcome}")
+        return got
+    counts["impossible"] += got["status"] == "impossible"
+    for part in ("prompt", "generated"):
+        check_scores(f"{label} {part}", got[part], transcript[part], tiny)
+        reference_sum = sum(log for _, log in transcript[part])
+        own_sum = sum(score[2] for score in got[part])
+        error = abs(got[part + "_log"] - reference_sum)
+        worst["decode_sum"] = max(worst["decode_sum"], error / max(1, len(got[part])))
+        if error > DECODE_LOG * max(1, len(got[part])) or abs(got[part + "_log"] - own_sum) > 1e-12 * (1 + abs(own_sum)):
+            fail(label, f"{part} log-likelihood {got[part + '_log']!r}, token sum {own_sum!r}, reference {reference_sum!r}")
+    for weights in transcript["weights"]:
+        worst["decode_total"] = max(worst["decode_total"], abs(float(weights.sum()) - 1.0))
+        if abs(float(weights.sum()) - 1.0) > DECODE_SUM:
+            fail(label, f"the reference distribution sums to {weights.sum()!r}")
+    if read is not None:
+        pairs = read_pairs(read)
+        l2 = float(np.linalg.norm(promote(pairs) - reference_state) / np.linalg.norm(reference_state))
+        worst["decode_l2"] = max(worst["decode_l2"], l2)
+        if l2 > DECODE_L2:
+            fail(label, f"state relative L2 {l2:.3e}")
+        if pairs[1 << memory_qubits :].any():
+            fail(label, "an amplitude outside the token-zero slab is not zero")
+    return got
+
+
+def check_same(label, got, expected):
+    counts["decode_exact"] += 1
+    if got != expected:
+        fail(label, f"{str(got)[:120]!r} differs from {str(expected)[:120]!r}")
+
+
+def history_dependence(steps, memory_qubits, token_qubits):
+    start = start_state(None, memory_qubits + token_qubits)
+    following = []
+    for token in range(1 << token_qubits):
+        scored, _ = reference_token(start, steps, memory_qubits, token_qubits, lambda bit, _: token >> bit & 1)
+        weights = token_weights(circuit_reference(scored[2], steps), memory_qubits)
+        following.append(weights / weights.sum())
+    spread = max(float(np.abs(first - second).max()) for first in following for second in following)
+    worst["history"] = spread
+    print(f"  next-token distributions after each first token: largest difference {spread:.4f}")
+    if spread < HISTORY_SPREAD:
+        fail("history dependence", f"the next-token distribution moves by only {spread:.3e}")
+
+
+def decode_replay(binary, folder):
+    cases = [
+        (3, 2, 2, [1, 3, 0], 8, False),
+        (4, 3, 3, [5, 2], 6, True),
+        (2, 4, 2, [], 10, False),
+        (6, 4, 2, [9, 1, 14], 0, False),
+        (10, 4, 2, [3], 5, True),
+        (0, 3, 2, [6], 6, False),
+        (3, 0, 2, [0, 0], 4, True),
+        (0, 0, 1, [0], 3, False),
+    ]
+    for memory_qubits, token_qubits, depth, prompt, generate, uploaded in cases:
+        qubits = memory_qubits + token_qubits
+        label = f"replay [{memory_qubits},{token_qubits}] depth {depth} prompt {prompt} generate {generate}"
+        path = decode_fixture(folder, f"replay {memory_qubits} {token_qubits}", memory_qubits, token_qubits, depth)
+        pairs = memory_state(memory_qubits, token_qubits) if uploaded else None
+        seed = int(rng.integers(0, 1 << 63)) * 2 + 1
+        operations = [decode_operation(seed, generate, prompt, path), "norm", f"read:0:{1 << qubits}"]
+        results = circuit_process(binary, folder, label, memory_qubits, token_qubits, pairs, operations)
+        if not results:
+            continue
+        steps = circuit_steps(path)
+        start = start_state(pairs, qubits)
+        transcript, reference_state = reference_decode(start, steps, memory_qubits, token_qubits, prompt, generate, SplitMix64(seed))
+        check_decode(label, results[0], transcript, results[2], reference_state, memory_qubits)
+        if abs(float(results[1]) - 1.0) > CIRCUIT_DRIFT:
+            fail(label, f"squared norm after decoding is {results[1]}")
+        again = circuit_process(binary, folder, label + " again", memory_qubits, token_qubits, pairs, operations)
+        if again:
+            check_same(label + " same-seed replay", again, results)
+        if (memory_qubits, token_qubits) == (3, 2):
+            other = circuit_process(binary, folder, label, memory_qubits, token_qubits, pairs, [decode_operation(seed + 1, generate, prompt, path)])
+            print(f"  seed {seed}: generated {[score[0] for score in parse_transcript(results[0])['generated']]}")
+            print(f"  seed {seed + 1}: generated {[score[0] for score in parse_transcript(other[0])['generated']]}")
+            history_dependence(steps, memory_qubits, token_qubits)
+
+
+def decode_split(binary, folder):
+    path = decode_fixture(folder, "split", 3, 2, 2)
+    seed = 20261128
+    split = [decode_operation(seed, 2, [1, 3], path), decode_operation("same", 3, [], path)]
+    split += [decode_operation("same", 5, [], path), "read:0:32"]
+    whole = [decode_operation(seed, 10, [1, 3], path), "read:0:32"]
+    split_results = circuit_process(binary, folder, "split sampling", 3, 2, None, split)
+    whole_results = circuit_process(binary, folder, "uninterrupted sampling", 3, 2, None, whole)
+    if not (split_results and whole_results):
+        return
+    transcript, reference_state = reference_decode(start_state(None, 5), circuit_steps(path), 3, 2, [1, 3], 10, SplitMix64(seed))
+    whole_got = check_decode("uninterrupted sampling", whole_results[0], transcript, whole_results[1], reference_state, 3)
+    if whole_got is None:
+        return
+    parts = [parse_transcript(result) for result in split_results[:3]]
+    check_same("split sampling prompt", parts[0]["prompt"], whole_got["prompt"])
+    check_same("split sampling tokens", [score for part in parts for score in part["generated"]], whole_got["generated"])
+    check_same("split sampling state", split_results[3], whole_results[1])
+    print(f"  2 + 3 + 5 tokens equal 10 in one call: {[score[0] for score in whole_got['generated']]}")
+
+
+def decode_exact_sequences(binary, folder):
+    path = decode_fixture(folder, "sequences", 1, 2, 3)
+    steps = circuit_steps(path)
+    unitary = np.stack([circuit_reference(np.eye(8, dtype=np.complex128)[memory], steps) for memory in range(2)], axis=1)
+    blocks = [unitary[2 * token : 2 * token + 2] for token in range(4)]
+    got = {}
+    for sequence in itertools.product(range(4), repeat=3):
+        label = f"sequence {sequence}"
+        results = circuit_process(binary, folder, label, 1, 2, None, [decode_operation(0, 0, sequence, path)])
+        if not results or not succeeded(label, results[0], True):
+            continue
+        counts["sequences"] += 1
+        got[sequence] = parse_transcript(results[0])
+        vector = np.array([1.0, 0.0], dtype=np.complex128)
+        expected = []
+        for token in sequence:
+            following = blocks[token] @ vector
+            expected.append((token, float(np.log(norm_squared(following) / norm_squared(vector)))))
+            vector = following
+        check_scores(label, got[sequence]["prompt"], expected, False)
+        probability, reference = float(np.exp(got[sequence]["prompt_log"])), norm_squared(vector)
+        ratio = abs(probability - reference) / (DECODE_ATOL + DECODE_RTOL * reference)
+        worst["sequence_ratio"] = max(worst["sequence_ratio"], ratio)
+        if ratio > 1.0:
+            fail(label, f"sequence probability {probability!r}, reference ||A_c A_b A_a|0>||^2 = {reference!r}")
+    if len(got) != 64:
+        return
+    total = sum(np.exp(transcript["prompt_log"]) for transcript in got.values())
+    worst["sequence_total"] = abs(total - 1.0)
+    if abs(total - 1.0) > 64 * DECODE_ATOL:
+        fail("sequence total", f"64 sequence probabilities sum to {total!r}")
+    for length in range(3):
+        for prefix in itertools.product(range(4), repeat=length):
+            fill = (0,) * (2 - length)
+            following = [got[prefix + (token,) + fill]["prompt"][length][1] for token in range(4)]
+            worst["conditional_sum"] = max(worst["conditional_sum"], abs(sum(following) - 1.0))
+            if abs(sum(following) - 1.0) > 4 * DECODE_ATOL:
+                fail(f"prefix {prefix}", f"next-token probabilities sum to {sum(following)!r}")
+            for token in range(4):
+                for tail in itertools.product(range(4), repeat=2 - length):
+                    scores = got[prefix + (token,) + tail]["prompt"][: length + 1]
+                    if scores != got[prefix + (token,) + fill]["prompt"][: length + 1]:
+                        fail(f"prefix {prefix + (token,)}", "the prefix scores depend on later tokens")
+    print(f"  64 sequences: probability total {total!r}, 21 prefixes' next-token sums checked")
+
+
+def decode_rejections(binary, folder):
+    path = decode_fixture(folder, "boundary", 3, 2, 2)
+    pairs = memory_state(3, 2)
+    read = "read:0:32"
+    operations = [read, decode_operation(1, 0, [], path), read, "norm"]
+    results = circuit_process(binary, folder, "empty request", 3, 2, pairs, operations)
+    if results and succeeded("empty request", results[1], True):
+        got = parse_transcript(results[1])
+        empty = (got["status"], got["prompt"], got["generated"], got["prompt_log"], got["generated_log"])
+        check_same("empty request result", empty, ("complete", [], [], 0.0, 0.0))
+        check_unchanged("empty request state", read_pairs(results[0]), pairs)
+        check_unchanged("empty request state after", read_pairs(results[2]), pairs)
+    mismatched = write_circuit(folder / "decode split 2 3.qseq", 2, 3, 2, circuit_angles(5, 2))
+    wider = write_circuit(folder / "decode width 4 2.qseq", 4, 2, 1, circuit_angles(6, 1))
+    rejected = [
+        decode_operation(1, 0, [0, 1, 4], path),
+        decode_operation(1, 5, [4], path),
+        decode_operation(1, 0, [1, 4294967295], path),
+        decode_operation(1, 2, [1, -1], path),
+        decode_operation(1, 2, [1, 2], mismatched),
+        decode_operation(1, 2, [], wider),
+        decode_operation(1, 2, [1], folder / "no such decode file.qseq"),
+        decode_operation("x", 2, [], path),
+        "decode:1:2",
+    ]
+    operations = [step for operation in rejected for step in (operation, read)]
+    results = circuit_process(binary, folder, "decode rejections", 3, 2, pairs, operations)
+    for index, operation in enumerate(rejected if results else []):
+        label = f"rejected {operation.replace(str(folder), '<dir>')[:60]}"
+        succeeded(label, results[2 * index], False)
+        check_unchanged(label, read_pairs(results[2 * index + 1]), pairs)
+        print(f"  {label}: {results[2 * index].replace(str(folder), '<dir>')[:100]}")
+    for memory_qubits, token_qubits in [(0, 0), (3, 0)]:
+        empty = decode_fixture(folder, f"zero width {memory_qubits} {token_qubits}", memory_qubits, token_qubits, 1)
+        pairs = memory_state(memory_qubits, token_qubits)
+        operations = [decode_operation(1, 1, [0, 1], empty), f"read:0:{pairs.shape[0]}"]
+        results = circuit_process(binary, folder, "zero-width rejection", memory_qubits, token_qubits, pairs, operations)
+        if results:
+            succeeded(f"zero-width [{memory_qubits},{token_qubits}] prompt token 1", results[0], False)
+            check_unchanged(f"zero-width [{memory_qubits},{token_qubits}] state", read_pairs(results[1]), pairs)
+
+
+def decode_impossible(binary, folder):
+    fixed = [(layer, 3, kind, 0.0) for layer in range(2) for kind in (0, 1)]
+    path = decode_fixture(folder, "impossible", 2, 2, 2, fixed)
+    steps = circuit_steps(path)
+    read = "read:0:16"
+    seed = 77
+    for pairs, accepted, failing in [(None, [1, 0], [2, 1]), (None, [], [3]), (memory_state(2, 2), [0], [3, 2])]:
+        label = f"impossible {failing[0]} after {accepted}{' from an uploaded memory state' if pairs is not None else ''}"
+        start = start_state(pairs, 4)
+        transcript, reference_state = reference_decode(start, steps, 2, 2, accepted + failing, 0, SplitMix64(seed))
+        weights = transcript["weights"][-1]
+        first_bit = weights[failing[0] & 1] + weights[(failing[0] & 1) + 2]
+        if not (weights[failing[0]] == 0.0 and first_bit > 0.0):
+            fail(label, f"the fixture does not give token {failing[0]} a possible first bit and an empty second bit")
+        stopped = [decode_operation(seed, 0, accepted + failing, path), read, decode_operation("same", 4, [], path), read]
+        prefix = [decode_operation(seed, 0, accepted, path), read, decode_operation("same", 4, [], path), read]
+        stopped_results = circuit_process(binary, folder, label, 2, 2, pairs, stopped)
+        prefix_results = circuit_process(binary, folder, label + " prefix", 2, 2, pairs, prefix)
+        if not (stopped_results and prefix_results):
+            continue
+        got = check_decode(label, stopped_results[0], transcript, stopped_results[1], reference_state, 2)
+        if got is None:
+            continue
+        check_same(label + " accepted scores", got["prompt"], parse_transcript(prefix_results[0])["prompt"])
+        check_unchanged(label + " restored state", read_pairs(stopped_results[1]), read_pairs(prefix_results[1]))
+        if not accepted:
+            check_unchanged(label + " restored state is the start", read_pairs(stopped_results[1]), as_pairs(start).astype(np.float32))
+        check_same(label + " decoding again", stopped_results[2], prefix_results[2])
+        check_same(label + " state after decoding again", stopped_results[3], prefix_results[3])
+        continued, continued_state = reference_decode(reference_state, steps, 2, 2, [], 4, SplitMix64(seed))
+        check_decode(label + " decoding again vs reference", stopped_results[2], continued, stopped_results[3], continued_state, 2)
+        print(f"  {label}: {stopped_results[0][:60]}..., restored bit for bit")
+
+
+def decode_tiny(binary, folder):
+    pi = np.float32(np.pi)
+    for name, angles, prompt in [("tiny one branch", (1e-20, 0.0), [2, 3, 1, 2]), ("tiny zero branch", (0.0, pi), [0, 1, 2, 0])]:
+        fixed = [(0, 3, 0, angles[0]), (0, 3, 1, angles[1])]
+        path = decode_fixture(folder, name, 2, 2, 1, fixed)
+        transcript, reference_state = reference_decode(start_state(None, 4), circuit_steps(path), 2, 2, prompt, 3, SplitMix64(5))
+        results = circuit_process(binary, folder, name, 2, 2, None, [decode_operation(5, 3, prompt, path), "read:0:16"])
+        if results:
+            got = check_decode(name, results[0], transcript, results[1], reference_state, 2, tiny=True)
+            smallest = min(score[1] for score in got["prompt"]) if got else float("nan")
+            reference = min(np.exp(log) for _, log in transcript["prompt"])
+            print(f"  {name}: smallest forced probability {smallest:.6e}, reference {reference:.6e}")
+
+
+def decoding(binary, folder):
+    folder = folder / "decode files with spaces"
+    folder.mkdir()
+    for group in (decode_replay, decode_split, decode_exact_sequences, decode_rejections, decode_impossible, decode_tiny):
+        before = (counts["processes"], len(failures))
+        print(f"{group.__name__}:")
+        group(binary, folder)
+        print(f"  {counts['processes'] - before[0]} processes, {len(failures) - before[1]} failures")
+
+
 def main():
     default_binary = Path(__file__).resolve().parent.parent / "target" / "release" / "numerics.exe"
     parser = argparse.ArgumentParser()
@@ -932,6 +1328,7 @@ def main():
         print("rejected_constructions:")
         rejected_constructions(binary, folder)
         circuits(binary, folder)
+        decoding(binary, folder)
     print(f"seed {SEED}, numpy {np.__version__}, {time.perf_counter() - started:.1f} s")
     print(f"processes {counts['processes']}, expected errors {counts['errors']}")
     print(f"exact comparisons {counts['exact']} (bit-identical required)")
@@ -969,6 +1366,25 @@ def main():
         f"circuit identities and rejections: {counts['circuit_exact']} bit-identical reads, "
         f"{counts['circuit_rejections']} rejected operations"
     )
+    print(
+        f"decodes {counts['decodes']} compared, {counts['decode_tokens']} token scores: worst probability error / "
+        f"(atol {DECODE_ATOL:g} + rtol {DECODE_RTOL:g} * p) = {worst['decode_ratio']:.4f}, worst log-score error "
+        f"{worst['decode_log']:.3e} (limit {DECODE_LOG:g}), worst log-likelihood error per token {worst['decode_sum']:.3e}, "
+        f"worst state relative L2 {worst['decode_l2']:.3e} (limit {DECODE_L2:g})"
+    )
+    print(
+        f"reference token distributions before normalization: worst |sum - 1| {worst['decode_total']:.3e} "
+        f"(limit {DECODE_SUM:g}); history spread {worst['history']}"
+    )
+    print(
+        f"exact sequences {counts['sequences']}: worst probability error / tolerance {worst['sequence_ratio']:.4f}, "
+        f"|total - 1| {worst['sequence_total']:.3e}, worst |next-token sum - 1| {worst['conditional_sum']:.3e}"
+    )
+    print(
+        f"tiny branches: worst relative probability error {worst['tiny_prob']:.3e} (limit {TINY_RTOL:g}), "
+        f"worst log error {worst['tiny_log']:.3e}"
+    )
+    print(f"decode exact matches {counts['decode_exact']}, impossible prompts recovered {counts['impossible']}")
     for failure in failures:
         print("FAIL", failure)
     print("PASS" if not failures else f"{len(failures)} FAILURES")

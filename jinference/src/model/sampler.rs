@@ -17,7 +17,7 @@ impl Sampler {
             top_k,
             top_p,
             min_p,
-            rng: SplitMix64 { state: seed },
+            rng: SplitMix64::new(seed),
         }
     }
 
@@ -120,11 +120,15 @@ fn exp_weights(candidates: &[(u32, f32)], temperature: f32) -> Vec<f32> {
         .collect()
 }
 
-struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
     fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -135,5 +139,9 @@ impl SplitMix64 {
 
     fn next_f32(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u32 << 24) as f32
+    }
+
+    pub(crate) fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 }

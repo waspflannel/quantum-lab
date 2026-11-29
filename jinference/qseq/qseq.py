@@ -65,25 +65,27 @@ class Circuit(torch.nn.Module):
                 table = torch.stack(signs) if signs else basis.new_empty((0, basis.numel()))
                 self.register_buffer(f"signs_{parity}", table.double(), persistent=False)
 
-    def diagonal_phases(self):
+    def diagonal_phases(self, angles=None, first_layer=0):
+        if angles is None:
+            angles = self.angles
         phases = []
         if self.layout == MIXER:
             n = self.n_m + self.n_v
-            for layer in range(self.depth):
+            for layer in range(first_layer, self.depth):
                 start = angle_count(n, layer, self.layout, self.n_m) + 3*n
                 signs = getattr(self, f"signs_{layer % 2}")
-                half = self.angles[start:start+len(signs)].double() * -0.5
+                half = angles[start:start+len(signs)].double() * -0.5
                 phase = half @ signs
                 phases.append(torch.complex(phase.cos(), phase.sin()).to(torch.complex64))
         return phases
 
-    def apply_gates(self, state, cosine, sine, phases=None):
+    def apply_gates(self, state, cosine, sine, phases=None, first_layer=0, end_layer=None):
         n = self.n_m + self.n_v
         batch = state.shape[0]
-        index = 0
+        index = angle_count(n, first_layer, self.layout, self.n_m)
         if phases is None:
-            phases = self.diagonal_phases()
-        for layer in range(self.depth):
+            phases = self.diagonal_phases(first_layer=first_layer)
+        for layer in range(first_layer, self.depth if end_layer is None else end_layer):
             for q in range(n):
                 low, high = state.reshape(batch, -1, 2, 1 << q).unbind(2)
                 c, s = cosine[index], sine[index]
@@ -94,7 +96,7 @@ class Circuit(torch.nn.Module):
                 state = torch.stack((low*phase.conj(), high*phase), dim=2)
                 index += 3
             if self.layout == MIXER:
-                state = state.reshape(batch, -1) * phases[layer]
+                state = state.reshape(batch, -1) * phases[layer-first_layer]
                 index += getattr(self, f"signs_{layer % 2}").shape[0]
                 for q in range(self.n_m, n):
                     low, high = state.reshape(batch, -1, 2, 1 << q).unbind(2)
@@ -110,17 +112,22 @@ class Circuit(torch.nn.Module):
         return state.reshape(batch, 1 << self.n_v, 1 << self.n_m)
 
     def forward(self, ids):
+        return self.score_angles(ids, self.angles)
+
+    def score_angles(self, ids, angles, prefix=None, first_layer=0):
         batch, length = ids.shape
         state = self.angles.new_zeros((batch, 1 << self.n_v, 1 << self.n_m),
                                       dtype=torch.complex64)
         state[:, 0, 0] = 1
         rows = torch.arange(batch, device=ids.device)
-        half = self.angles.double() / 2
+        half = angles.double() / 2
         cosine, sine = half.cos().float(), half.sin().float()
-        phases = self.diagonal_phases()
+        phases = self.diagonal_phases(angles, first_layer)
         scores = []
         for position in range(length):
-            state = self.apply_gates(state, cosine, sine, phases)
+            if prefix is not None:
+                state = prefix * state[:, :1]
+            state = self.apply_gates(state, cosine, sine, phases, first_layer)
             weights = (state.real.double().square() + state.imag.double().square()).sum(-1)
             observed = ids[:, position]
             chosen = weights[rows, observed]
@@ -150,3 +157,47 @@ class Circuit(torch.nn.Module):
         if not np.isfinite(angles).all():
             raise ValueError("nonfinite angle")
         return cls(header["n_m"], header["n_v"], header["depth"], torch.from_numpy(angles), header["layout"])
+
+class WarmMixer(torch.nn.Module):
+    def __init__(self, token, n_m, seed):
+        super().__init__()
+        n_v, depth = token.n_v, token.depth
+        n = n_m + n_v
+        self.first_layer = depth - 3
+        self.n_m = n_m
+        angles = token.angles.new_zeros(angle_count(n, depth, MIXER, n_m))
+        token_indices, memory_indices = [], []
+        generator = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for layer in range(depth):
+                src = angle_count(n_v, layer)
+                src_end = angle_count(n_v, layer+1)
+                dst = angle_count(n, layer, MIXER, n_m)
+                dst_end = angle_count(n, layer+1, MIXER, n_m)
+                copied = dst + 3*n_m
+                copied_end = copied + src_end - src
+                angles[copied:copied_end] = token.angles[src:src_end]
+                if layer >= self.first_layer:
+                    angles[dst:copied].view(n_m, 3)[:, :2] = .05*torch.randn(n_m, 2, generator=generator)
+                    token_indices.extend(range(copied, copied_end))
+                    memory_indices.extend(range(dst, copied))
+                    memory_indices.extend(range(copied_end, dst_end))
+            state = angles.new_zeros((1, 1 << n_v, 1), dtype=torch.complex64)
+            state[:, 0] = 1
+            half = token.angles.double()/2
+            prefix = token.apply_gates(state, half.cos().float(), half.sin().float(), end_layer=self.first_layer)
+        self.register_buffer("prefix", prefix)
+        self.circuit = Circuit(n_m, n_v, depth, angles, MIXER).to(angles.device)
+        self.circuit.angles.requires_grad_(False)
+        self.register_buffer("indices", torch.tensor(token_indices + memory_indices, device=angles.device))
+        self.token_angles = torch.nn.Parameter(angles[token_indices])
+        self.memory_angles = torch.nn.Parameter(angles[memory_indices])
+
+    def packed(self):
+        return self.circuit.angles.index_copy(0, self.indices, torch.cat((self.token_angles, self.memory_angles)))
+
+    def forward(self, ids):
+        return self.circuit.score_angles(ids, self.packed(), self.prefix, self.first_layer)
+
+    def export_model(self):
+        return Circuit(self.n_m, self.circuit.n_v, self.circuit.depth, self.packed().detach(), MIXER)

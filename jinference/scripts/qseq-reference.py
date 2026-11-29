@@ -90,6 +90,8 @@ def main():
                 assert all(abs(log-s["log_probability"]) <= 1e-4
                            for log, s in zip(logs, scores["prompt"] + scores["generated"]))
                 print("held-out", repr(held), "continuation", repr(reply["continuation"]))
+        for metric, (error, where) in worst.items():
+            print(f"export {metric}: {error:.10g} ({where})")
         distinct = temp / "distinct angles.qseq"
         for layout in ("brickwall_xyz_rzz", "bipartite_xyz_rzz_ry"):
             angles = torch.linspace(-1.7, 2.1, angle_count(8, 3, layout, 3))

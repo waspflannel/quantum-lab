@@ -627,8 +627,8 @@ def circuit_bytes(header, angles):
     return b"QSEQ" + struct.pack("<I", len(text)) + text + np.asarray(angles, dtype="<f4").tobytes()
 
 
-def write_circuit(path, memory_qubits, token_qubits, depth, angles):
-    header = {"version": 1, "layout": LAYOUT, "n_m": memory_qubits, "n_v": token_qubits, "depth": depth}
+def write_circuit(path, memory_qubits, token_qubits, depth, angles, layout=LAYOUT):
+    header = {"version": 1, "layout": layout, "n_m": memory_qubits, "n_v": token_qubits, "depth": depth}
     Path(path).write_bytes(circuit_bytes(header, angles))
     return str(path)
 
@@ -650,7 +650,15 @@ def circuit_steps(path, pair_lists=None):
         for qubit in range(qubits):
             steps += [(kind, [qubit]) for kind in ("rx", "ry", "rz")]
         pairs = pair_lists[layer] if pair_lists else brick_pairs(qubits, layer)
-        steps += [("rzz", list(pair)) for pair in pairs]
+        if header["layout"] == "bipartite_xyz_rzz_ry":
+            memory = header["n_m"]
+            tokens = range(memory, qubits)
+            pairs = [(memory+a, memory+b) for a, b in brick_pairs(len(tokens), layer)]
+            pairs.extend(itertools.product(range(memory), tokens))
+            steps.extend(("rzz", list(pair)) for pair in pairs)
+            steps.extend(("ry", [q]) for q in tokens)
+        else:
+            steps += [("rzz", list(pair)) for pair in pairs]
     if len(steps) != len(angles):
         raise ValueError(f"{path}: {len(angles)} angles for {len(steps)} gates")
     return [(kind, targets, angle) for (kind, targets), angle in zip(steps, angles)]
@@ -904,6 +912,12 @@ def circuit_rejections(binary, folder):
 
 
 def circuits(binary, folder):
+    for m, v, depth in [(2, 3, 3), (0, 3, 2), (3, 0, 2), (0, 0, 3), (2, 3, 0)]:
+        count = angle_count(v, depth) + depth*(3*m + m*v + v)
+        angles = np.linspace(-1.7, 2.1, count)
+        path = write_circuit(folder / "mixer.qseq", m, v, depth, angles, "bipartite_xyz_rzz_ry")
+        forward_inverse_round_trip(binary, folder, "mixer", m, v, nonzero_pairs(1 << (m+v)), path)
+
     folder = folder / "circuit files with spaces"
     folder.mkdir()
     for group in (circuit_counts_and_pairs, circuit_ordering, circuit_identity, circuit_random, circuit_rejections):

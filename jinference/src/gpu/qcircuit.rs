@@ -21,13 +21,16 @@ struct Header {
     depth: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 enum Layout {
     #[serde(rename = "brickwall_xyz_rzz")]
     BrickwallXyzRzz,
+    #[serde(rename = "bipartite_xyz_rzz_ry")]
+    BipartiteXyzRzzRy,
 }
 
 pub struct Circuit {
+    layout: Layout,
     memory_qubits: u32,
     token_qubits: u32,
     depth: u32,
@@ -49,14 +52,24 @@ impl Circuit {
     pub fn apply(&self, state: &mut QuantumState) -> Result<(), Box<dyn Error>> {
         self.check_widths(state)?;
         for layer in 0..self.layers() {
-            let (rotations, pairs) = self.layer_angles(layer);
+            let (rotations, tail) = self.layer_angles(layer);
             for (qubit, &[x, y, z]) in (0..).zip(rotations) {
                 state.rx(qubit, x)?;
                 state.ry(qubit, y)?;
                 state.rz(qubit, z)?;
             }
-            for (first, &theta) in self.pair_starts(layer).zip(pairs) {
+            for (first, &theta) in self.pair_starts(layer).zip(tail) {
                 state.rzz(first, first + 1, theta)?;
+            }
+            if let Layout::BipartiteXyzRzzRy = self.layout {
+                let (cross, readout) = self.mixer_angles(layer, tail);
+                for (index, &theta) in cross.iter().enumerate() {
+                    let (m, q) = self.cross_pair(index);
+                    state.rzz(m, q, theta)?;
+                }
+                for (q, &theta) in (self.memory_qubits..).zip(readout) {
+                    state.ry(q, theta)?;
+                }
             }
         }
         Ok(())
@@ -65,8 +78,18 @@ impl Circuit {
     pub fn apply_inverse(&self, state: &mut QuantumState) -> Result<(), Box<dyn Error>> {
         self.check_widths(state)?;
         for layer in (0..self.layers()).rev() {
-            let (rotations, pairs) = self.layer_angles(layer);
-            for (first, &theta) in self.pair_starts(layer).zip(pairs).rev() {
+            let (rotations, tail) = self.layer_angles(layer);
+            if let Layout::BipartiteXyzRzzRy = self.layout {
+                let (cross, readout) = self.mixer_angles(layer, tail);
+                for (q, &theta) in (self.memory_qubits..self.qubits()).zip(readout).rev() {
+                    state.ry(q, -theta)?;
+                }
+                for (index, &theta) in cross.iter().enumerate().rev() {
+                    let (m, q) = self.cross_pair(index);
+                    state.rzz(m, q, -theta)?;
+                }
+            }
+            for (first, &theta) in self.pair_starts(layer).zip(tail).rev() {
                 state.rzz(first, first + 1, -theta)?;
             }
             for (qubit, &[x, y, z]) in (0..self.qubits()).zip(rotations).rev() {
@@ -83,7 +106,7 @@ impl Circuit {
         let (header, payload) = bytes[PREFIX_BYTES..].split_at(length);
         let Header {
             version,
-            layout: Layout::BrickwallXyzRzz,
+            layout,
             n_m: memory_qubits,
             n_v: token_qubits,
             depth,
@@ -97,8 +120,9 @@ impl Circuit {
                 format!("{qubits} qubits is more than the {MAX_QUBITS} a state holds").into(),
             );
         }
-        let angles = read_angles(payload, angle_count(qubits, u64::from(depth)))?;
+        let angles = read_angles(payload, layout.count(memory_qubits, token_qubits, depth))?;
         Ok(Self {
+            layout,
             memory_qubits,
             token_qubits,
             depth,
@@ -131,15 +155,35 @@ impl Circuit {
     }
 
     fn layer_angles(&self, layer: u32) -> (&[[f32; 3]], &[f32]) {
-        let qubits = u64::from(self.qubits());
-        let start = angle_count(qubits, u64::from(layer)) as usize;
-        let end = angle_count(qubits, u64::from(layer) + 1) as usize;
+        let offset = |depth| {
+            self.layout
+                .count(self.memory_qubits, self.token_qubits, depth) as usize
+        };
+        let start = offset(layer);
+        let end = offset(layer + 1);
         let (rotations, pairs) = self.angles[start..end].split_at(3 * self.qubits() as usize);
         (rotations.as_chunks().0, pairs)
     }
 
+    fn mixer_angles<'a>(&self, layer: u32, tail: &'a [f32]) -> (&'a [f32], &'a [f32]) {
+        tail[self.pair_starts(layer).len()..]
+            .split_at((self.memory_qubits * self.token_qubits) as usize)
+    }
+
+    fn cross_pair(&self, index: usize) -> (u32, u32) {
+        let index = index as u32;
+        (
+            index / self.token_qubits,
+            self.memory_qubits + index % self.token_qubits,
+        )
+    }
+
     fn pair_starts(&self, layer: u32) -> StepBy<Range<u32>> {
-        (layer % 2..self.qubits().saturating_sub(1)).step_by(2)
+        let base = match self.layout {
+            Layout::BrickwallXyzRzz => 0,
+            Layout::BipartiteXyzRzzRy => self.memory_qubits,
+        };
+        (base + layer % 2..self.qubits().saturating_sub(1)).step_by(2)
     }
 }
 
@@ -158,10 +202,17 @@ fn header_length(bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
     Ok(length)
 }
 
-fn angle_count(qubits: u64, layers: u64) -> u64 {
-    let even_pairs = qubits / 2;
-    let odd_pairs = qubits.saturating_sub(1) / 2;
-    3 * qubits * layers + layers.div_ceil(2) * even_pairs + layers / 2 * odd_pairs
+impl Layout {
+    fn count(self, memory: u32, tokens: u32, depth: u32) -> u64 {
+        let (m, v, layers) = (u64::from(memory), u64::from(tokens), u64::from(depth));
+        let (width, extra) = match self {
+            Self::BrickwallXyzRzz => (m + v, 0),
+            Self::BipartiteXyzRzzRy => (v, m * v + v),
+        };
+        (3 * (m + v) + extra) * layers
+            + layers.div_ceil(2) * (width / 2)
+            + (layers / 2) * (width.saturating_sub(1) / 2)
+    }
 }
 
 fn read_angles(payload: &[u8], count: u64) -> Result<Vec<f32>, Box<dyn Error>> {

@@ -91,8 +91,10 @@ def main():
                            for log, s in zip(logs, scores["prompt"] + scores["generated"]))
                 print("held-out", repr(held), "continuation", repr(reply["continuation"]))
         distinct = temp / "distinct angles.qseq"
-        Circuit(3, 5, 3, torch.linspace(-1.7, 2.1, angle_count(8, 3))).save(distinct)
-        compare(Circuit.load(distinct).cuda(), distinct, "distinct", list(range(32)), worst)
+        for layout in ("brickwall_xyz_rzz", "bipartite_xyz_rzz_ry"):
+            angles = torch.linspace(-1.7, 2.1, angle_count(8, 3, layout, 3))
+            Circuit(3, 5, 3, angles, layout).save(distinct)
+            compare(Circuit.load(distinct).cuda(), distinct, layout, list(range(32)), worst)
     for metric, (error, where) in worst.items():
         print(f"{metric}: {error:.10g} ({where})")
 

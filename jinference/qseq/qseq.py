@@ -34,22 +34,55 @@ class QSeqTokenizer:
         return "".join(self.characters[i] for i in ids)
 
 
-def angle_count(n, depth):
+BRICK = "brickwall_xyz_rzz"
+MIXER = "bipartite_xyz_rzz_ry"
+
+
+def angle_count(n, depth, layout=BRICK, n_m=0):
+    if layout == MIXER:
+        v = n - n_m
+        return angle_count(v, depth) + depth*(3*n_m + n_m*v + v)
+    if layout != BRICK:
+        raise ValueError("unknown circuit layout")
     return 3*n*depth + ((depth+1)//2)*(n//2) + (depth//2)*(max(n-1, 0)//2)
 
 
 class Circuit(torch.nn.Module):
-    def __init__(self, n_m, n_v, depth, angles):
+    def __init__(self, n_m, n_v, depth, angles, layout=BRICK):
         super().__init__()
         self.n_m, self.n_v, self.depth = n_m, n_v, depth
-        if angles.shape != (angle_count(n_m+n_v, depth),):
+        self.layout = layout
+        if angles.shape != (angle_count(n_m+n_v, depth, layout, n_m),):
             raise ValueError("wrong angle count")
         self.angles = torch.nn.Parameter(angles)
 
-    def apply_gates(self, state, cosine, sine):
+        if layout == MIXER:
+            basis = torch.arange(1 << (n_m+n_v), device=angles.device)
+            for parity in range(2):
+                pairs = [(q, q+1) for q in range(n_m+parity, n_m+n_v-1, 2)]
+                pairs += [(m, q) for m in range(n_m) for q in range(n_m, n_m+n_v)]
+                signs = [1 - 2*(((basis >> a) ^ (basis >> b)) & 1) for a, b in pairs]
+                table = torch.stack(signs) if signs else basis.new_empty((0, basis.numel()))
+                self.register_buffer(f"signs_{parity}", table.double(), persistent=False)
+
+    def diagonal_phases(self):
+        phases = []
+        if self.layout == MIXER:
+            n = self.n_m + self.n_v
+            for layer in range(self.depth):
+                start = angle_count(n, layer, self.layout, self.n_m) + 3*n
+                signs = getattr(self, f"signs_{layer % 2}")
+                half = self.angles[start:start+len(signs)].double() * -0.5
+                phase = half @ signs
+                phases.append(torch.complex(phase.cos(), phase.sin()).to(torch.complex64))
+        return phases
+
+    def apply_gates(self, state, cosine, sine, phases=None):
         n = self.n_m + self.n_v
         batch = state.shape[0]
         index = 0
+        if phases is None:
+            phases = self.diagonal_phases()
         for layer in range(self.depth):
             for q in range(n):
                 low, high = state.reshape(batch, -1, 2, 1 << q).unbind(2)
@@ -60,10 +93,19 @@ class Circuit(torch.nn.Module):
                 phase = torch.complex(cosine[index+2], sine[index+2])
                 state = torch.stack((low*phase.conj(), high*phase), dim=2)
                 index += 3
+            if self.layout == MIXER:
+                state = state.reshape(batch, -1) * phases[layer]
+                index += getattr(self, f"signs_{layer % 2}").shape[0]
+                for q in range(self.n_m, n):
+                    low, high = state.reshape(batch, -1, 2, 1 << q).unbind(2)
+                    c, s = cosine[index], sine[index]
+                    state = torch.stack((c*low - s*high, s*low + c*high), dim=2)
+                    index += 1
+                continue
             for q in range(layer % 2, n-1, 2):
                 phase = torch.complex(cosine[index], sine[index])
-                phases = torch.stack((phase.conj(), phase, phase, phase.conj()))
-                state = state.reshape(batch, -1, 4, 1 << q) * phases[:, None]
+                factors = torch.stack((phase.conj(), phase, phase, phase.conj()))
+                state = state.reshape(batch, -1, 4, 1 << q) * factors[:, None]
                 index += 1
         return state.reshape(batch, 1 << self.n_v, 1 << self.n_m)
 
@@ -75,9 +117,10 @@ class Circuit(torch.nn.Module):
         rows = torch.arange(batch, device=ids.device)
         half = self.angles.double() / 2
         cosine, sine = half.cos().float(), half.sin().float()
+        phases = self.diagonal_phases()
         scores = []
         for position in range(length):
-            state = self.apply_gates(state, cosine, sine)
+            state = self.apply_gates(state, cosine, sine, phases)
             weights = (state.real.double().square() + state.imag.double().square()).sum(-1)
             observed = ids[:, position]
             chosen = weights[rows, observed]
@@ -90,7 +133,7 @@ class Circuit(torch.nn.Module):
         return torch.stack(scores, dim=1) if scores else self.angles.new_empty((batch, 0), dtype=torch.float64)
 
     def save(self, path):
-        header = json.dumps(dict(version=1, layout="brickwall_xyz_rzz", n_m=self.n_m,
+        header = json.dumps(dict(version=1, layout=self.layout, n_m=self.n_m,
                                  n_v=self.n_v, depth=self.depth)).encode()
         angles = self.angles.detach().cpu().numpy().astype("<f4")
         Path(path).write_bytes(b"QSEQ" + struct.pack("<I", len(header)) + header + angles.tobytes())
@@ -101,9 +144,9 @@ class Circuit(torch.nn.Module):
         magic, size = struct.unpack_from("<4sI", data)
         header = json.loads(data[8:8+size].decode())
         if (magic != b"QSEQ" or set(header) != {"version", "layout", "n_m", "n_v", "depth"}
-                or header["version"] != 1 or header["layout"] != "brickwall_xyz_rzz"):
+                or header["version"] != 1 or header["layout"] not in (BRICK, MIXER)):
             raise ValueError("invalid QSEQ header")
         angles = np.frombuffer(data[8+size:], dtype="<f4").copy()
         if not np.isfinite(angles).all():
             raise ValueError("nonfinite angle")
-        return cls(header["n_m"], header["n_v"], header["depth"], torch.from_numpy(angles))
+        return cls(header["n_m"], header["n_v"], header["depth"], torch.from_numpy(angles), header["layout"])

@@ -42,6 +42,10 @@ impl Circuit {
         parsed.map_err(|error| format!("{}: {error}", path.display()).into())
     }
 
+    pub fn register_widths(&self) -> (u32, u32) {
+        (self.memory_qubits, self.token_qubits)
+    }
+
     pub fn apply(&self, state: &mut QuantumState) -> Result<(), Box<dyn Error>> {
         self.check_widths(state)?;
         for layer in 0..self.layers() {

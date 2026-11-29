@@ -21,12 +21,14 @@ impl BornSampler {
     }
 }
 
+#[derive(serde::Serialize)]
 pub struct TokenScore {
     pub id: u32,
     pub probability: f64,
     pub log_probability: f64,
 }
 
+#[derive(serde::Serialize)]
 pub struct DecodeOutput {
     pub prompt: Vec<TokenScore>,
     pub generated: Vec<TokenScore>,

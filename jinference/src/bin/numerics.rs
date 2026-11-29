@@ -18,6 +18,9 @@ const WINDOW: usize = 512;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|mode| mode == "qseq-text") {
+        return qseq_text(&args[1..]);
+    }
     if args.first().is_some_and(|mode| mode == "qstate") {
         return qstate(&args[1..]);
     }
@@ -108,6 +111,44 @@ fn perplexity(
         "{} tokens, {scored} scored, PPL {:.6}",
         ids.len(),
         (total / scored as f64).exp()
+    );
+    Ok(())
+}
+
+fn qseq_text(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let [model, sidecar, seed, count, prompt] = args else {
+        return Err("usage: numerics qseq-text MODEL TOKENIZER SEED COUNT PROMPT".into());
+    };
+    let tokenizer = jinference::qtokenizer::QSeqTokenizer::load(Path::new(sidecar))?;
+    let circuit = Circuit::load(Path::new(model))?;
+    let (memory, token) = circuit.register_widths();
+    if token != tokenizer.token_qubits() {
+        return Err("tokenizer width differs from circuit".into());
+    }
+    let ids = tokenizer.encode(prompt);
+    let mut sampler = BornSampler::new(seed.parse()?);
+    let mut state = QuantumState::zero(memory, token)?;
+    let (outcome, scores) = match decode(&circuit, &mut state, &ids, count.parse()?, &mut sampler)?
+    {
+        DecodeOutcome::Complete(output) => (serde_json::json!({"kind":"complete"}), output),
+        DecodeOutcome::ImpossiblePrompt {
+            accepted,
+            index,
+            id,
+        } => (
+            serde_json::json!({"kind":"impossible_prompt","index":index,"id":id}),
+            accepted,
+        ),
+    };
+    let generated = scores
+        .generated
+        .iter()
+        .map(|score| score.id)
+        .collect::<Vec<_>>();
+    let continuation = tokenizer.decode(&generated)?;
+    println!(
+        "{}",
+        serde_json::json!({"prompt_ids":ids,"outcome":outcome,"scores":scores,"continuation":continuation})
     );
     Ok(())
 }

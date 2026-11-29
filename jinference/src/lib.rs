@@ -1,6 +1,7 @@
 mod cpu;
 mod gpu;
 pub mod model;
+pub mod qtokenizer;
 pub mod timings;
 pub mod tokenizer;
 pub mod weightloader;

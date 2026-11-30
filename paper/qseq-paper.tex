@@ -1,0 +1,336 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[letterpaper,top=0.85in,bottom=0.95in,left=0.7in,right=0.7in,columnsep=0.22in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{newtxtext}
+\let\Bbbk\relax
+\usepackage{newtxmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={Q-Seq: An Experimental Test of a Quantum-Inspired Sequential Language Engine},
+  pdfauthor={Jaden Varghese},
+  pdfkeywords={quantum-inspired models, sequential language modeling, hidden Markov models, tensor networks}
+}
+
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\titlespacing*{\section}{0pt}{1.15ex plus 0.3ex}{0.6ex plus 0.15ex}
+\titlespacing*{\subsection}{0pt}{1.0ex plus 0.25ex}{0.45ex plus 0.1ex}
+\setlength{\parskip}{0pt}
+\setlength{\textfloatsep}{10pt plus 3pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\pretolerance=2000
+\tolerance=4000
+
+\title{\vspace{-0.6em}Q-Seq: An Experimental Test of a\\
+Quantum-Inspired Sequential Language Engine}
+\author{Jaden Varghese\\[0.35em]
+{\normalsize\normalfont November 29, 2026}}
+\date{}
+
+\begin{document}
+
+\twocolumn[{%
+\maketitle
+\vspace{-1.4em}
+\begin{abstract}
+\noindent
+We tested Q-Seq, a quantum-inspired sequential language engine, as a possible replacement for the transformer.
+Instead of looking back over the whole history with attention, Q-Seq keeps a small memory of qubits, mixes it with a token register, and samples the next character by measuring that register (Born's rule).
+After the measurement the state collapses, the token qubits are reset, and the updated memory is carried to the next step.
+We trained and evaluated the model on a 32-character encoding of Shakespeare's sonnets~1--10 (4{,}895 training characters and 1{,}238 held out).
+Q-Seq reached the add-0.1 bigram score of 2.461~nats/character and then stalled there, including a hand-built exact bigram circuit and later training with 6, 7, and 8 memory qubits.
+A tiny transformer with the same number of parameters reached 2.232.
+We conclude that this design did not earn its keep on this test, discuss what is fixable versus structural, and point to tensor-network compression of transformers as the follow-on direction.
+The lab reports and code are in the companion repository at \url{https://github.com/waspflannel/quantum-lab}.
+\end{abstract}
+\vspace{0.9em}
+}]
+
+\section{Introduction}
+\label{sec:intro}
+
+Today's language models are transformers~\cite{vaswani2017}.
+When they write the next letter or word, they look back over everything they have already written---that is attention---and then pick what comes next.
+
+Q-Seq is a different idea.
+Instead of storing a growing record of the past and attending over it, the model keeps a fixed-size memory made of qubits, updates that memory as it goes, and samples the next character from a short learned circuit.
+If a tiny memory could predict text as well as a transformer, we would have a simpler engine.
+If it needed the kind of entanglement that is hard to simulate classically, we would have a reason to think about real quantum hardware later.
+
+The first goal was modest and testable: train this engine on a small text, see if it could beat simple classical predictors, and then get close to a tiny transformer with a similar number of parameters.
+This paper is a plain-language write-up of that experiment.
+Every number below comes from the checked-in results files in the repository.
+
+\section{The Q-Seq model}
+\label{sec:model}
+
+Think of two small registers of qubits sitting in GPU memory.
+
+\begin{enumerate}
+  \item \textbf{Memory.} A handful of qubits, written $|m_t\rangle$, that are supposed to remember what has been read so far, in compressed form.
+  \item \textbf{Token.} A few more qubits that stand for the next character.
+  Five token qubits can label 32 possible characters.
+  At the start of each step they are reset to $|0\rangle$.
+\end{enumerate}
+
+A learned circuit $U_\theta$---a sequence of small rotations whose angles we train---mixes the two registers:
+\begin{equation}
+  U_\theta |m_t\rangle |0\rangle
+  = \sum_{x \in V}
+    \sqrt{p(x\mid m_t)}\,
+    |m_{t+1}^{(x)}\rangle |x\rangle.
+  \label{eq:unitary}
+\end{equation}
+We then measure the token qubits.
+The chance of each character $x$ is given by Born's rule.
+If $A_x = \langle x | U_\theta | 0 \rangle$ is the operator that acts on memory when $x$ is observed, then
+\begin{equation}
+  p(x\mid m_t)
+  = \bigl\| A_x |m_t\rangle \bigr\|^2,
+  \qquad
+  \sum_{x \in V} A_x^\dagger A_x = I.
+  \label{eq:born}
+\end{equation}
+The second identity says the circuit has to be an isometry: a rigid, reversible map on amplitudes, not an arbitrary function.
+
+After the measurement, the state collapses.
+The memory is forced to be consistent with the letter just observed and then renormalized,
+\begin{equation}
+  |m_{t+1}\rangle
+  = \frac{A_x |m_t\rangle}{\bigl\| A_x |m_t\rangle \bigr\|}.
+  \label{eq:collapse}
+\end{equation}
+We reset the token qubits back to $|0\rangle$, keep the updated memory, and apply the same circuit again.
+
+That is the whole loop: mix, read a letter, collapse, reset, and carry the memory forward.
+Because we measure at every step, the only thing that continues is a compressed hidden state.
+The update has the same shape as a hidden Markov model~\cite{rabiner1989}, or more precisely a hidden quantum Markov model~\cite{monras2011}.
+Superposition inside one step does not, by itself, give the model a way to look back over the whole history the way attention does.
+
+\section{Experimental setup}
+\label{sec:setup}
+
+We used the same small, public-domain test all the way through.
+
+\paragraph{Text.}
+Shakespeare's sonnets~1--10, from Project Gutenberg ebook~1041.
+Sonnets~1--8 were the training set (4{,}895 characters).
+Sonnets~9--10 were held out (1{,}238 characters).
+
+\paragraph{Tokenizer.}
+A 32-character alphabet: space, a--z, newline, apostrophe, comma, period, and an unknown-character token.
+Five token qubits therefore cover the vocabulary exactly.
+
+\paragraph{Score.}
+Held-out negative log-likelihood (NLL), in nats per character.
+Lower is better: the number measures how surprised the model is by the held-out poems.
+(A nat is the unit you get when you use the natural logarithm.
+The comparisons are what matter.)
+Perplexity is $\exp(\mathrm{NLL})$.
+
+\paragraph{Baselines.}
+A uniform predictor (every character equally likely); a unigram (uses how often each character appears in training); an add-0.1 smoothed bigram (uses the previous character); an add-0.1 smoothed trigram (uses the previous two characters); and two tiny character-level transformers~\cite{vaswani2017}.
+The trigram's smoothing constant was chosen on a held-in slice of the training poems and then refit on all eight.
+Both transformers used tied embeddings, a short context of seven characters, and one causal attention block.
+The ``matched'' transformer has 8{,}160 parameters, the same count as the largest Q-Seq model.
+The larger transformer has 19{,}296 parameters, about 2.4 times as many.
+
+The engine itself is a GPU state-vector simulator, with a Rust implementation checked against independent PyTorch and NumPy references.
+The numbers in Section~\ref{sec:results} were obtained on a desktop NVIDIA GeForce RTX~5070, except for one longer Colab T4 run recorded in a later results file and quoted as such.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Building the engine}
+Parts 1--4 built and checked the simulator: a dense complex state of up to 30~qubits (8~GiB) in VRAM, the rotation and entangling gates used by the circuit, a file format for learned angles, and the measure--collapse--reset decode loop.
+These parts all passed their numerical checks.
+Part~5 added the 32-character tokenizer, a PyTorch trainer, and a notebook, and checked that Rust and PyTorch agreed on an exported model.
+That first training run was only a wiring test; its scores are not comparable to the full held-out numbers below.
+
+\subsection{Early training}
+On a local smoke run, the best Part~6 model (three memory qubits, six layers) reached held-out NLL~3.367.
+That beat uniform (3.466) but was still worse than the memoryless unigram (2.986).
+Resetting the memory before every character barely changed the score (a gap of about $-0.00003$), which means the model was not really using its memory.
+
+To check that training itself was not broken, Part~7 trained a memoryless circuit (zero memory qubits).
+It reached 2.985802412, essentially the unigram.
+The trainer worked.
+A new layout that couples every memory qubit to every token bit, with a stronger start and a warmup/cosine learning-rate schedule, reached 3.278 on the same local smoke run.
+That improved on Part~6 and showed a small benefit from carrying memory (resetting raised NLL by about 0.022), but it still did not beat the unigram.
+
+Part~8 first trained the token-only circuit to the unigram, copied those angles into a larger memory model, and started the memory-coupling angles at zero.
+At step zero the model matched the unigram, as intended.
+After a short local train, the best checkpoint was still that starting point (NLL~2.986).
+A longer Colab T4 run, recorded in the Part~9 and Part~10 results, reached 2.9747 with six memory qubits at update~1{,}100, and 2.9796 with four memory qubits.
+That is a hair better than the unigram, and still about 0.51~nats worse than the bigram.
+The memory-reset gap was only about $+0.02$.
+
+\subsection{Can Q-Seq represent a bigram?}
+If the architecture cannot even express ``the next letter depends on the last letter,'' then training was never going to help.
+
+A literal plan---write the last character's identity into memory, then look it up---is impossible under our measure-and-reset rule.
+Unitarity gets in the way: the relevant row would need squared norm~1, and the training counts give about 4.51.
+
+A different plan works.
+Instead of storing the last character as an ordinary identity, memory stores a \emph{predictive} state: a compressed picture of what usually follows that character.
+With five memory qubits we hand-built that circuit, with no training.
+It scored 2.461---the exact add-0.1 bigram, within float32 rounding.
+The loaded circuit scored 2.461068168583, about $1.76\times 10^{-7}$ above the analytical 2.461067992924.
+The export used 1{,}338 layers.
+Training from a noisy copy of this construction, and from scratch in the same structured parameterization, both recovered the same score.
+
+So the stall in Parts~6--8 was not that a bigram is inexpressible.
+It was that a shallow circuit with freely trained gate angles did not find it.
+
+\subsection{The decisive test}
+We then trained the Part~9 whole-step isometry directly, with more memory---6, 7, and 8 memory qubits---on the same sonnet split, and compared it to the trigram and to the two tiny transformers.
+Table~\ref{tab:results} reports the held-out scores.
+
+All three Q-Seq widths started at the exact bigram score.
+After training they stayed there.
+Each one early-stopped and selected update zero as its best checkpoint.
+The best reported float32 number, for 8 memory qubits, was 2.461067858: a $1.3\times 10^{-7}$ difference from the bigram, which is numerical noise, not a real gain.
+Their memory-reset gaps matched the bigram's, and their samples were identical to the bigram's.
+
+The trigram reached 2.363.
+The matched transformer reached 2.232.
+The slightly larger transformer scored a little worse on this tiny held-out set (2.246), which is not surprising with only two validation sonnets.
+
+The pre-committed stop rule was: Q-Seq earns its keep if it beats the bigram by at least 0.02~nats/character and finishes within 0.05 of the matched transformer.
+It missed both thresholds.
+That is a practical stall.
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\caption{Held-out negative log-likelihood on sonnets~9--10 (1{,}238 characters), from the Part~10 results file.
+NLL is in nats per character; perplexity is $\exp(\mathrm{NLL})$.
+The reset gap is the increase in NLL when context is cleared before every character.
+Headline figures in the text are rounded to three decimals; this table keeps the reported digits.
+}
+\label{tab:results}
+\vspace{0.3em}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Model & Parameters & NLL & PPL & Reset gap & Best update \\
+\midrule
+Uniform & 0 & 3.465735903 & 32.00000 & 0.000000000 & --- \\
+Unigram & 31 & 2.985560493 & 19.79760 & 0.000000000 & --- \\
+Bigram (add-0.1) & 1{,}023 & 2.461067993 & 11.71732 & 0.524492500 & --- \\
+Trigram (add-0.1) & 32{,}767 & 2.363473116 & 10.62780 & 0.622087377 & --- \\
+Matched transformer & 8{,}160 & 2.231657096 & 9.31529 & 0.753903427 & 1{,}375 \\
+Larger transformer & 19{,}296 & 2.245552148 & 9.44563 & 0.740008375 & 1{,}100 \\
+Q-Seq, 6 memory qubits & 2{,}016 & 2.461067875 & 11.71732 & 0.524492650 & 0 \\
+Q-Seq, 7 memory qubits & 4{,}064 & 2.461067861 & 11.71732 & 0.524492666 & 0 \\
+Q-Seq, 8 memory qubits & 8{,}160 & 2.461067858 & 11.71732 & 0.524492668 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Why it failed}
+\label{sec:analysis}
+
+Four things, in ordinary language, explain the stall.
+
+\paragraph{One small memory, overwritten every step, is not attention.}
+A transformer can look back at every previous character when it picks the next one~\cite{vaswani2017}.
+Q-Seq has to squeeze the past into a fixed handful of qubits and then overwrite that memory as it goes.
+That is a much tighter bottleneck.
+More memory qubits---we tried 6, 7, and 8---did not break the stall on this corpus.
+
+\paragraph{Measuring and collapsing makes the model behave like a classical hidden Markov model.}
+Because we measure the letter at every step and reset the token qubits, the only thing that carries forward is a compressed hidden state~\cite{rabiner1989,monras2011}.
+We never delayed measurement across many letters.
+That ``coherent reasoning'' idea was a later phase we did not reach, and it would not have fixed this training result.
+
+\paragraph{Training is a hard, constrained optimization.}
+The circuit cannot be an arbitrary function; it has to be an isometry, as in~\eqref{eq:born}.
+Part~9 showed that the bigram \emph{is} representable, but the obvious gate-angle training of Parts~6--8 did not find it, and the structured isometry training of Part~10 started at the bigram and could not move past it in the budget we used.
+Even when the target is representable, the path to it---and the path beyond it---is difficult.
+
+\paragraph{Simulating this on a GPU did not buy us a modeling advantage.}
+The Rust, PyTorch, and NumPy simulator was accurate.
+That is necessary, but it is not a reason to prefer the model.
+A full state-vector simulation costs a lot of memory and time to replay a process that, after measure and reset, is doing hidden-Markov work.
+Running the same circuit on a real quantum computer would not have changed the Part~10 scores, and it would not remove the memory-versus-attention bottleneck.
+
+\paragraph{What is fixable, and what looks fundamental.}
+Some pieces are improvable with more design work: how we parameterize and initialize the circuit (Part~9's predictive-memory construction was a real fix for expressivity); optimizer, depth, and learning-rate choices; and training on a larger corpus or with a different objective.
+
+What looks structural, and is why we are stopping, is the interface to history.
+A single overwritten memory is weaker than attention.
+Measure-and-reset at every character commits the model to a hidden-state recurrence: that is not a bug in the implementation, it is the decode loop we chose.
+Once we gave the model a parameterization that could represent the bigram exactly, extra memory and further training did not beat 2.461, while a tiny transformer with the same parameter count reached 2.232.
+
+A different architecture---for example one that does not collapse every character, or one that compresses a transformer rather than replacing it---is a new project, not a patch on this one.
+
+\section{Lessons and future work}
+\label{sec:lessons}
+
+We learned five things.
+
+A careful GPU quantum-state engine, with gates, a circuit file format, and a measure/reset decode loop, can be built and checked against independent references (Parts~1--5).
+The trainer can learn a simple distribution when the architecture can express it (the memoryless unigram test in Part~7).
+Calling the model quantum does not automatically give better sequence modeling: after collapse, the useful part of Q-Seq is a constrained hidden-state model.
+Representability and trainability are different questions; we had to prove the first before we could fairly judge the second.
+On this sonnet test, Q-Seq did not earn its keep against a bigram, a trigram, or a matched transformer.
+
+The conclusion is limited to these poems, this tokenizer, and these training budgets, as the Part~10 report says.
+We do not claim that no quantum-inspired recurrence could ever work.
+We do claim that this one, pushed through the tests we set, stalled.
+
+The interesting remaining thread is not ``replace the transformer with a qubit memory.''
+It is tensor-network compression of transformers: keep the model that already works, and see whether tensor networks can make it smaller or cheaper to run~\cite{perezgarcia2007,orus2014,han2018,miller2021}.
+That work continues in \mbox{Inference Lab} (\url{https://github.com/waspflannel/inference-lab}).
+
+\section*{Acknowledgments}
+The per-part laboratory reports, including the exact scores quoted here, are in the \texttt{jinference/results/} directory of the companion repository.
+
+\begin{thebibliography}{9}
+
+\bibitem{vaswani2017}
+A.~Vaswani, N.~Shazeer, N.~Parmar, J.~Uszkoreit, L.~Jones, A.~N.~Gomez, \L.~Kaiser, and I.~Polosukhin.
+\newblock Attention is all you need.
+\newblock In {\em Advances in Neural Information Processing Systems}, volume~30, 2017.
+
+\bibitem{rabiner1989}
+L.~R.~Rabiner.
+\newblock A tutorial on hidden Markov models and selected applications in speech recognition.
+\newblock {\em Proceedings of the IEEE}, 77(2):257--286, 1989.
+
+\bibitem{monras2011}
+A.~Monras, A.~Beige, and K.~Wiesner.
+\newblock Hidden quantum Markov models and non-adaptive read-out of many-body states.
+\newblock {\em Applied Mathematical and Computational Sciences}, 3:93, 2011.
+
+\bibitem{perezgarcia2007}
+D.~Perez-Garcia, F.~Verstraete, M.~M.~Wolf, and J.~I.~Cirac.
+\newblock Matrix product state representations.
+\newblock {\em Quantum Information \& Computation}, 7(5):401--430, 2007.
+
+\bibitem{orus2014}
+R.~Or\'us.
+\newblock A practical introduction to tensor networks: Matrix product states and projected entangled pair states.
+\newblock {\em Annals of Physics}, 349:117--158, 2014.
+
+\bibitem{han2018}
+Z.-Y.~Han, J.~Wang, H.~Fan, L.~Wang, and P.~Zhang.
+\newblock Unsupervised generative modeling using matrix product states.
+\newblock {\em Physical Review X}, 8:031012, 2018.
+
+\bibitem{miller2021}
+J.~Miller, G.~Rabusseau, and J.~Terilla.
+\newblock Tensor networks for probabilistic sequence modeling.
+\newblock In {\em Proceedings of the 24th International Conference on Artificial Intelligence and Statistics},
+      volume~130, pages 3079--3087.\ PMLR, 2021.
+
+\end{thebibliography}
+
+\end{document}

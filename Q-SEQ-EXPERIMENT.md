@@ -1,6 +1,6 @@
 # The Q-Seq experiment
 
-This is a plain-language account of Project Q-Seq: what we tried to build, how we tested it, the numbers we got, and why we are stopping.
+This is a plain-language account of Project Q-Seq: what we tried to build, how we tested it, the numbers we got, and why we are stopping. An [arXiv-style PDF](paper/qseq-paper.pdf) of this write-up is also in the repository.
 
 The lab notes for each step live under [`jinference/results/`](jinference/results/). Every number in this document comes from those files.
 
